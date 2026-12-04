@@ -139,3 +139,22 @@ test('fetch runs a fixed number of queries, sequentially, regardless of clinic c
   assert.ok(queries.length <= 3, `expected <= 3 queries, got ${queries.length}`);
   assert.strictEqual(maxInFlight, 1);
 });
+
+test('updatedAt is the newest stored timestamp (sitemap lastmod, GLO-100)', () => {
+  const procs = procRows(7, 3);
+  const [c] = buildIndexableClinics([clinicRow({
+    LastRatingUpdate: new Date('2026-11-01T00:00:00Z'),
+    GpLastUpdated: new Date('2026-11-20T12:00:00Z'),
+    PhotosLastUpdated: '2026-10-05T00:00:00Z'
+  })], procs, { baseURL: BASE });
+  assert.strictEqual(c.updatedAt, '2026-11-20T12:00:00.000Z');
+
+  const [d] = buildIndexableClinics([clinicRow({ LastRatingUpdate: null, GpLastUpdated: 'junk' })], procs, { baseURL: BASE });
+  assert.strictEqual(d.updatedAt, null);
+});
+
+test('clinics query selects the timestamps behind updatedAt', () => {
+  assert.match(CLINICS_SQL, /c\.LastRatingUpdate/);
+  assert.match(CLINICS_SQL, /g\.LastUpdated AS GpLastUpdated/);
+  assert.match(CLINICS_SQL, /MAX\(LastUpdated\) AS PhotosLastUpdated/);
+});

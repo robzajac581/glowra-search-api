@@ -35,7 +35,8 @@ const PRICED_CLINICS_SQL = `
 
 const CLINICS_SQL = `
   WITH photos AS (
-    SELECT ClinicID, COUNT(*) AS n FROM ClinicPhotos GROUP BY ClinicID
+    SELECT ClinicID, COUNT(*) AS n, MAX(LastUpdated) AS PhotosLastUpdated
+    FROM ClinicPhotos GROUP BY ClinicID
   ),
   primaryPhoto AS (
     SELECT ClinicID, PhotoID, PhotoReference, PhotoURL,
@@ -55,6 +56,9 @@ const CLINICS_SQL = `
     c.Longitude,
     c.GoogleRating,
     c.GoogleReviewCount,
+    c.LastRatingUpdate,
+    g.LastUpdated AS GpLastUpdated,
+    photos.PhotosLastUpdated,
     g.Street,
     g.City AS GpCity,
     g.State AS GpState,
@@ -107,6 +111,21 @@ function trimOrNull(value) {
   if (value === null || value === undefined) return null;
   const s = String(value).trim();
   return s || null;
+}
+
+/**
+ * Newest of the clinic's stored timestamps, as ISO 8601, or null if none.
+ * Used as the sitemap lastmod (GLO-100). Procedures have no timestamp column,
+ * so this is the best stored signal: rating refresh, Google Places data, photos.
+ */
+function latestTimestamp(values) {
+  let latest = null;
+  for (const value of values) {
+    if (value === null || value === undefined || value === '') continue;
+    const t = new Date(value).getTime();
+    if (Number.isFinite(t) && (latest === null || t > latest)) latest = t;
+  }
+  return latest === null ? null : new Date(latest).toISOString();
 }
 
 function toNumberOrNull(value) {
@@ -168,6 +187,7 @@ function buildIndexableClinics(clinicRows, procedureRows, { baseURL } = {}) {
       longitude: toNumberOrNull(c.Longitude),
       rating: toNumberOrNull(c.GoogleRating),
       reviewCount: toNumberOrNull(c.GoogleReviewCount) || 0,
+      updatedAt: latestTimestamp([c.LastRatingUpdate, c.GpLastUpdated, c.PhotosLastUpdated]),
       category: normalizeCategory(c.Category),
       description: trimOrNull(c.Description),
       // A URL on our photo proxy (or a stored non-Google URL). Formatting it
