@@ -46,7 +46,7 @@ made before 2026-11-12 that photos were the main cost were wrong.
 |---|---|---|
 | Code | Rating refresh is **monthly per clinic**: a clinic is refreshed only once `LastRatingUpdate` is >30 days old, stalest first, **max 50 per night** (`RATING_REFRESH_MAX_PER_RUN`). No rating refresh at startup. | `jobs/scheduledRefresh.js` |
 | Code | Photo proxy stops calling Google after **500 fetches per rolling 24h** (`GOOGLE_PHOTO_FETCH_LIMIT`), serving stale cache or a 503 placeholder. The count is persisted hourly in `dbo.GooglePhotoFetchBuckets`, so deploys don't reset it. | `utils/googlePhotoBudget.js`, `utils/googlePhotoBudgetStore.js` |
-| Google | **Daily quota: 1,200 requests/day** on legacy Places (`billable_default`, `1/d/{project}`). Was unlimited. Over it, Google returns errors and the site degrades. | Consumer quota override on the project |
+| Google | **Daily quota: 600 requests/day** on legacy Places (`billable_default`, `1/d/{project}`). Was unlimited, then 1,200. Over it, Google returns errors and the site degrades. A Sunday (~490 Details calls with the photo refresh, plus ~100 photo fetches) lands just under it: 593 on 2026-12-13. | Consumer quota override on the project (set via Cloud Quotas) |
 | Google | **Budget alert $60/month**, emailing billing admins at 50/90/100/150% ($30/$54/$60/$90). | Billing → Budgets & caps |
 | Ops | **Weekly report** every Monday ~9am: call counts, month-to-date cost estimate, flags. Read-only. | `scripts/googleSpendReport.py`; scheduled task `glowra-google-spend-weekly` on Rob's Mac |
 
@@ -108,3 +108,4 @@ Live photo-budget usage: `GET https://glowra-search-api.onrender.com/api/health/
 - 2026-11-12: real invoice read for the first time. Daily rating refresh found
   to be ~85% of cost and moved to monthly per clinic. Photo budget breaker
   shipped (GLO-76). 1,200/day quota and $60 alert set. Weekly report scheduled.
+- 2026-11-26: daily quota lowered from 1,200 to 600 (Cloud Quotas, Rob's account).
