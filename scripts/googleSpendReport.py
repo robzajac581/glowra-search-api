@@ -17,6 +17,7 @@ Usage: python3 -I scripts/googleSpendReport.py [days=7]   (docs/GOOGLE_PLACES_CO
 
 import datetime as dt
 import json
+import shutil
 import subprocess
 import sys
 import urllib.parse
@@ -42,7 +43,9 @@ EXPECTED_DETAILS_PER_DAY = 60          # ~15 ratings + spikes; Sundays add ~450 
 
 
 def token():
-    out = subprocess.run(["gcloud", "auth", "print-access-token"], capture_output=True, text=True)
+    # shutil.which finds gcloud.cmd on Windows, where a bare "gcloud" fails to launch.
+    gcloud = shutil.which("gcloud") or "gcloud"
+    out = subprocess.run([gcloud, "auth", "print-access-token"], capture_output=True, text=True)
     if out.returncode != 0:
         sys.exit("gcloud is not signed in. Run: gcloud auth login (pick rob.glowra@gmail.com)")
     return out.stdout.strip()
@@ -57,29 +60,39 @@ def get(url, tok, params=None):
 
 
 def daily_calls(tok, days):
-    end = dt.datetime.now(dt.timezone.utc).replace(minute=0, second=0, microsecond=0)
-    start = end - dt.timedelta(days=days)
-    d = get(
-        f"https://monitoring.googleapis.com/v3/projects/{PROJECT}/timeSeries",
-        tok,
-        {
-            "filter": f'metric.type="serviceruntime.googleapis.com/api/request_count" '
-                      f'AND resource.labels.service="{SERVICE}"',
-            "interval.startTime": start.isoformat().replace("+00:00", "Z"),
-            "interval.endTime": end.isoformat().replace("+00:00", "Z"),
-            "aggregation.alignmentPeriod": "86400s",
-            "aggregation.perSeriesAligner": "ALIGN_SUM",
-            "aggregation.crossSeriesReducer": "REDUCE_SUM",
-            "aggregation.groupByFields": "resource.labels.method",
-        },
-    )
+    """Calls per method per UTC calendar day, for the last `days` days including today.
+
+    Counts are fetched hourly and summed by the UTC date the hour started on.
+    Daily (86400s) alignment is not used: its windows are anchored to the query's
+    end time, not midnight, and labelling them by end date counted a Sunday
+    refresh on both Sunday and Monday (2026-12-14 report)."""
+    now = dt.datetime.now(dt.timezone.utc)
+    end = now.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=days - 1)
+    params = {
+        "filter": f'metric.type="serviceruntime.googleapis.com/api/request_count" '
+                  f'AND resource.labels.service="{SERVICE}"',
+        "interval.startTime": start.isoformat().replace("+00:00", "Z"),
+        "interval.endTime": end.isoformat().replace("+00:00", "Z"),
+        "aggregation.alignmentPeriod": "3600s",
+        "aggregation.perSeriesAligner": "ALIGN_SUM",
+        "aggregation.crossSeriesReducer": "REDUCE_SUM",
+        "aggregation.groupByFields": "resource.labels.method",
+    }
     table = {}  # method -> {date: count}
-    for ts in d.get("timeSeries", []):
-        method = ts["resource"]["labels"].get("method", "unknown")
-        for p in ts.get("points", []):
-            day = p["interval"]["endTime"][:10]
-            table.setdefault(method, {})[day] = int(p["value"].get("int64Value", 0))
-    return table
+    while True:
+        d = get(f"https://monitoring.googleapis.com/v3/projects/{PROJECT}/timeSeries", tok, params)
+        for ts in d.get("timeSeries", []):
+            method = ts["resource"]["labels"].get("method", "unknown")
+            for p in ts.get("points", []):
+                day = p["interval"]["startTime"][:10]
+                if day < start.strftime("%Y-%m-%d"):
+                    continue
+                counts = table.setdefault(method, {})
+                counts[day] = counts.get(day, 0) + int(p["value"].get("int64Value", 0))
+        if not d.get("nextPageToken"):
+            return table
+        params["pageToken"] = d["nextPageToken"]
 
 
 def quota(tok):
