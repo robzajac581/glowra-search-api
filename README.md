@@ -426,6 +426,8 @@ This ensures:
 | `NODE_ENV` | No | `development` | Environment (development/production) |
 | `API_BASE_URL` | No | Auto-detected from request | Base URL for photo proxy and provider photo URLs. Auto-constructs from incoming request if not set (e.g., `http://localhost:3001` or `https://your-domain.com`). Only override if needed. |
 | `RATING_REFRESH_ON_VIEW_DAILY_CAP` | No | `100` | Max rating refresh calls to Google per 24h; `0` disables |
+| `PHOTO_CACHE_DIR` | No | `.photo-cache` | Folder for cached photos; set to a persistent disk's mount path to keep them across deploys |
+| `PHOTO_CACHE_MAX_MB` | No | `1536` | Photo cache size limit; past it the least recently used images are deleted |
 | `TZ` | No | `America/New_York` | Timezone for scheduled jobs |
 | `CLINIC_MANAGEMENT_API_KEY` | Yes* | - | API key for clinic management endpoints (*required for clinic management features) |
 

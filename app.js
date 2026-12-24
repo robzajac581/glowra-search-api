@@ -83,7 +83,7 @@ app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ limit: '15mb', extended: true }));
 
 // Photo cache configuration (shared with the refresh job so cache keys match)
-const { PHOTO_CACHE_DIR, PHOTO_CACHE_DURATION, PHOTO_SIZES, cacheKeyForPhoto } = require('./utils/photoCache');
+const { PHOTO_CACHE_DIR, PHOTO_CACHE_DURATION, PHOTO_SIZES, cacheKeyForPhoto, photoCacheStore } = require('./utils/photoCache');
 const { photoBudget } = require('./utils/googlePhotoBudget');
 const { logBilledPhotoFetch, logBlockedPhotoFetch } = require('./utils/photoCallerLog');
 const { mayNotBillPhoto } = require('./utils/outdatedBrowser');
@@ -262,6 +262,7 @@ async function sendPhotoWithoutGoogle(res, { cacheFilePath, staleCache, cacheKey
         'Last-Modified': staleCache.stats.mtime.toUTCString(),
         'ETag': `"${cacheKey}-stale"`
       });
+      photoCacheStore.touch(cacheKey);
       return res.send(stalePhoto);
     } catch (staleReadError) {
       // Fall through to the 503.
@@ -425,6 +426,7 @@ app.get('/api/photos/clinic/:clinicId', async (req, res) => {
           'ETag': `"${cacheKey}"`
         });
 
+        photoCacheStore.touch(cacheKey);
         return res.send(cachedPhoto);
       }
       staleCache = { stats, meta };
@@ -453,14 +455,13 @@ app.get('/api/photos/clinic/:clinicId', async (req, res) => {
       const imageBuffer = Buffer.from(response.data);
       const contentType = response.headers['content-type'] || 'image/jpeg';
 
-      // Cache the image
-      await fs.writeFile(cacheFilePath, imageBuffer);
-      await fs.writeFile(cacheMetaPath, JSON.stringify({
+      // Cache the image. Never throws: if the save fails, the image is still sent.
+      await photoCacheStore.store(cacheKey, imageBuffer, {
         contentType,
         clinicId: clinic.ClinicID,
         clinicName: clinic.ClinicName,
         cachedAt: new Date().toISOString()
-      }));
+      });
 
       // Serve the image
       res.set({
@@ -636,6 +637,7 @@ app.get('/api/photos/proxy/:photoId', async (req, res) => {
           'ETag': `"${cacheKey}"`
         });
 
+        photoCacheStore.touch(cacheKey);
         return res.send(cachedPhoto);
       }
 
@@ -668,16 +670,15 @@ app.get('/api/photos/proxy/:photoId', async (req, res) => {
       const imageBuffer = Buffer.from(response.data);
       const contentType = response.headers['content-type'] || 'image/jpeg';
 
-      // Cache the image
-      await fs.writeFile(cacheFilePath, imageBuffer);
-      await fs.writeFile(cacheMetaPath, JSON.stringify({
+      // Cache the image. Never throws: if the save fails, the image is still sent.
+      await photoCacheStore.store(cacheKey, imageBuffer, {
         contentType,
         photoId: photo.PhotoID,
         clinicId: photo.ClinicID,
         size: size,
         maxWidth: maxWidth,
         cachedAt: new Date().toISOString()
-      }));
+      });
 
       // Serve the image
       res.set({
@@ -710,6 +711,7 @@ app.get('/api/photos/proxy/:photoId', async (req, res) => {
             'Last-Modified': staleCache.stats.mtime.toUTCString(),
             'ETag': `"${cacheKey}-stale"`
           });
+          photoCacheStore.touch(cacheKey);
           return res.send(stalePhoto);
         } catch (staleReadError) {
           console.error(`Failed to read stale cache for photo ${photoId}:`, staleReadError.message);
