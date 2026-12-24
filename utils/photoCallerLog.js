@@ -2,8 +2,9 @@
  * Who triggers our billed Google photo fetches.
  *
  * Render's request logs (user agents) need a paid plan, so the photo routes log
- * one line per billed fetch: the caller's user agent and the host of the page
- * that asked for the photo. No IP address, no full referring URL.
+ * one line per billed fetch with the caller's user agent. No IP address and no
+ * referrer (our own pages request photos with no-referrer, so it can't tell a
+ * visitor from a bot).
  */
 
 const MAX_USER_AGENT = 200;
@@ -13,18 +14,9 @@ function quoted(value) {
   return JSON.stringify(String(value).replace(/[^\x20-\x7e]/g, '?').slice(0, MAX_USER_AGENT));
 }
 
-function refererHost(referer) {
-  if (!referer) return 'none';
-  try {
-    return new URL(referer).host || 'invalid';
-  } catch {
-    return 'invalid';
-  }
-}
-
 function describePhotoCaller(req) {
   const userAgent = req.get('user-agent');
-  return `ua=${userAgent ? quoted(userAgent) : 'none'} from=${refererHost(req.get('referer'))}`;
+  return `ua=${userAgent ? quoted(userAgent) : 'none'}`;
 }
 
 /** Call only when a billed Google fetch is about to happen. Never throws. */

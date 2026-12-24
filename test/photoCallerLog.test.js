@@ -88,8 +88,8 @@ beforeEach(async () => {
   await clearCache();
 });
 
-const HEADERS = { 'user-agent': 'TestBot/1.0', referer: 'https://www.glowra.com/clinic/private-path-1?q=secret' };
-const EXPECTED = `[photo-fetch] photo=${PHOTO_ID} ua="TestBot/1.0" from=www.glowra.com`;
+const HEADERS = { 'user-agent': 'TestBot/1.0' };
+const EXPECTED = `[photo-fetch] photo=${PHOTO_ID} ua="TestBot/1.0"`;
 
 describe('billed photo fetch logging', () => {
   test('/api/photos/proxy logs one line for a billed fetch and none for a cache hit', async () => {
@@ -114,9 +114,8 @@ describe('billed photo fetch logging', () => {
     assert.deepEqual(lines, []);
   });
 
-  test('missing or odd headers are handled', () => {
-    assert.equal(describePhotoCaller(fakeReq({})), 'ua=none from=none');
-    assert.equal(describePhotoCaller(fakeReq({ 'user-agent': 'x', referer: 'not a url' })), 'ua="x" from=invalid');
+  test('a missing user agent is handled', () => {
+    assert.equal(describePhotoCaller(fakeReq({})), 'ua=none');
   });
 
   test('a user agent cannot forge log lines or flood the log', () => {
