@@ -88,8 +88,8 @@ beforeEach(async () => {
   await clearCache();
 });
 
-const HEADERS = { 'user-agent': 'TestBot/1.0' };
-const EXPECTED = `[photo-fetch] photo=${PHOTO_ID} ua="TestBot/1.0"`;
+const HEADERS = { 'user-agent': 'TestBot/1.0', 'sec-fetch-dest': 'image' };
+const EXPECTED = `[photo-fetch] photo=${PHOTO_ID} ua="TestBot/1.0" sec-fetch="image"`;
 
 describe('billed photo fetch logging', () => {
   test('/api/photos/proxy logs one line for a billed fetch and none for a cache hit', async () => {
@@ -107,6 +107,24 @@ describe('billed photo fetch logging', () => {
     assert.deepEqual(lines, [EXPECTED]);
   });
 
+  test('made-up sizes and photo ID suffixes share one cache entry, so they bill once', async () => {
+    const base = `${baseUrl}/api/photos/proxy/${PHOTO_ID}`;
+    for (const url of [base, `${base}?size=medium`, `${base}?size=a`, `${base}?size=constructor`,
+      `${base}?size=large&size=large`, `${base}abc?size=medium`, `${baseUrl}/api/photos/proxy/0${PHOTO_ID}`]) {
+      assert.equal((await fetch(url, { headers: HEADERS })).status, 200, url);
+    }
+    assert.equal(lines.length, 1);
+    // The three real sizes stay separate images.
+    await fetch(`${base}?size=large`, { headers: HEADERS });
+    await fetch(`${base}?size=thumbnail`, { headers: HEADERS });
+    assert.equal(lines.length, 3);
+  });
+
+  test('a photo ID that is not a number is a 400', async () => {
+    assert.equal((await fetch(`${baseUrl}/api/photos/proxy/abc`)).status, 400);
+    assert.deepEqual(lines, []);
+  });
+
   test('nothing is logged when the budget refuses the fetch', async () => {
     budgetLeft = false;
     const res = await fetch(`${baseUrl}/api/photos/proxy/${PHOTO_ID}`, { headers: HEADERS });
@@ -114,8 +132,8 @@ describe('billed photo fetch logging', () => {
     assert.deepEqual(lines, []);
   });
 
-  test('a missing user agent is handled', () => {
-    assert.equal(describePhotoCaller(fakeReq({})), 'ua=none');
+  test('missing headers are handled', () => {
+    assert.equal(describePhotoCaller(fakeReq({})), 'ua=none sec-fetch=none');
   });
 
   test('a user agent cannot forge log lines or flood the log', () => {

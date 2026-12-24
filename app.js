@@ -83,7 +83,7 @@ app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ limit: '15mb', extended: true }));
 
 // Photo cache configuration (shared with the refresh job so cache keys match)
-const { PHOTO_CACHE_DIR, PHOTO_CACHE_DURATION, cacheKeyForPhoto } = require('./utils/photoCache');
+const { PHOTO_CACHE_DIR, PHOTO_CACHE_DURATION, PHOTO_SIZES, cacheKeyForPhoto } = require('./utils/photoCache');
 const { photoBudget } = require('./utils/googlePhotoBudget');
 const { logBilledPhotoFetch } = require('./utils/photoCallerLog');
 // GLO-144: Google photo references are refreshed only when one breaks.
@@ -510,13 +510,14 @@ app.get('/api/photos/clinic/:clinicId', async (req, res) => {
 app.get('/api/photos/proxy/:photoId', async (req, res) => {
   let pool;
   try {
-    const { photoId } = req.params;
-    const { size = 'medium' } = req.query;
-    
-    // Validate photo ID
-    if (!photoId || isNaN(parseInt(photoId))) {
+    // Normalise both inputs before they reach the cache key. An unknown size is
+    // served as medium and "12abc" is read as photo 12, so if the raw strings made
+    // the key, every made-up variant would be a cache miss and a billed fetch.
+    const photoId = parseInt(req.params.photoId, 10);
+    if (isNaN(photoId)) {
       return res.status(400).json({ error: 'Invalid photo ID' });
     }
+    const size = PHOTO_SIZES.includes(req.query.size) ? req.query.size : 'medium';
 
     // Validate and map size parameter to maxwidth
     const sizeMap = {
@@ -525,7 +526,7 @@ app.get('/api/photos/proxy/:photoId', async (req, res) => {
       'large': 1600
     };
     
-    const maxWidth = sizeMap[size] || 800;
+    const maxWidth = sizeMap[size];
 
     pool = await db.getConnection();
     if (!pool) {
@@ -533,7 +534,7 @@ app.get('/api/photos/proxy/:photoId', async (req, res) => {
     }
 
     const request = pool.request();
-    request.input('photoId', sql.Int, parseInt(photoId));
+    request.input('photoId', sql.Int, photoId);
 
     // Get the photo reference and URL from ClinicPhotos table
     const result = await request.query(`

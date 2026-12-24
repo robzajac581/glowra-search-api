@@ -5,6 +5,10 @@
  * one line per billed fetch with the caller's user agent. No IP address and no
  * referrer (our own pages request photos with no-referrer, so it can't tell a
  * visitor from a bot).
+ *
+ * sec-fetch is the Sec-Fetch-Dest header, which real browsers add to every
+ * request ("image" for a photo on a page) and page scripts can't change. A
+ * caller that claims to be a current browser but sends none is not one.
  */
 
 const MAX_USER_AGENT = 200;
@@ -16,7 +20,8 @@ function quoted(value) {
 
 function describePhotoCaller(req) {
   const userAgent = req.get('user-agent');
-  return `ua=${userAgent ? quoted(userAgent) : 'none'}`;
+  const fetchDest = req.get('sec-fetch-dest');
+  return `ua=${userAgent ? quoted(userAgent) : 'none'} sec-fetch=${fetchDest ? quoted(fetchDest) : 'none'}`;
 }
 
 /** Call only when a billed Google fetch is about to happen. Never throws. */
