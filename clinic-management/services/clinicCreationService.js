@@ -1,4 +1,11 @@
 const { db, sql } = require('../../db');
+const { primaryPhotoOrderSql } = require('../../services/primaryPhoto');
+const {
+  tableHasPhotoProvenance,
+  provenanceSql,
+  ownerProvenance,
+  googleProvenance
+} = require('../../utils/photoProvenance');
 const draftService = require('./draftService');
 const duplicateDetectionService = require('./duplicateDetectionService');
 const { normalizeCategory } = require('../../utils/categoryNormalizer');
@@ -237,6 +244,8 @@ class ClinicCreationService {
     const googlePhotosFromDraft = draft.photos ? draft.photos.filter(p => p.source === 'google') : [];
     let displayOrder = 0;
 
+    const hasProvenance = await tableHasPhotoProvenance(transaction, 'ClinicPhotos', { forWrite: true });
+
     // Add user photos first if using 'user' or 'both'
     if ((photoSource === 'user' || photoSource === 'both') && userPhotos.length > 0) {
       for (const photo of userPhotos) {
@@ -249,9 +258,11 @@ class ClinicCreationService {
         request.input('displayOrder', sql.Int, displayOrder);
         request.input('photoType', sql.NVarChar(50), photo.photoType || 'clinic');
 
+        const provenance = provenanceSql(request, hasProvenance, ownerProvenance());
+
         await request.query(`
-          INSERT INTO ClinicPhotos (ClinicID, PhotoReference, PhotoURL, IsPrimary, DisplayOrder, LastUpdated)
-          VALUES (@clinicId, @photoReference, @photoURL, @isPrimary, @displayOrder, GETDATE())
+          INSERT INTO ClinicPhotos (ClinicID, PhotoReference, PhotoURL, IsPrimary, DisplayOrder, LastUpdated${provenance.columns})
+          VALUES (@clinicId, @photoReference, @photoURL, @isPrimary, @displayOrder, GETDATE()${provenance.values})
         `);
         
         displayOrder++;
@@ -278,9 +289,11 @@ class ClinicCreationService {
           request.input('isPrimary', sql.Bit, displayOrder === 0 ? 1 : 0);
           request.input('displayOrder', sql.Int, displayOrder);
 
+          const provenance = provenanceSql(request, hasProvenance, googleProvenance(photo.photoUrl));
+
           await request.query(`
-            INSERT INTO ClinicPhotos (ClinicID, PhotoReference, PhotoURL, Width, Height, IsPrimary, DisplayOrder, LastUpdated)
-            VALUES (@clinicId, @photoReference, @photoURL, @width, @height, @isPrimary, @displayOrder, GETDATE())
+            INSERT INTO ClinicPhotos (ClinicID, PhotoReference, PhotoURL, Width, Height, IsPrimary, DisplayOrder, LastUpdated${provenance.columns})
+            VALUES (@clinicId, @photoReference, @photoURL, @width, @height, @isPrimary, @displayOrder, GETDATE()${provenance.values})
           `);
           
           displayOrder++;
@@ -306,9 +319,11 @@ class ClinicCreationService {
             request.input('isPrimary', sql.Bit, displayOrder === 0 ? 1 : 0);
             request.input('displayOrder', sql.Int, displayOrder);
 
+            const provenance = provenanceSql(request, hasProvenance, googleProvenance(photo.urls?.large || photo.url));
+
             await request.query(`
-              INSERT INTO ClinicPhotos (ClinicID, PhotoReference, PhotoURL, Width, Height, IsPrimary, DisplayOrder, LastUpdated)
-              VALUES (@clinicId, @photoReference, @photoURL, @width, @height, @isPrimary, @displayOrder, GETDATE())
+              INSERT INTO ClinicPhotos (ClinicID, PhotoReference, PhotoURL, Width, Height, IsPrimary, DisplayOrder, LastUpdated${provenance.columns})
+              VALUES (@clinicId, @photoReference, @photoURL, @width, @height, @isPrimary, @displayOrder, GETDATE()${provenance.values})
             `);
             
             displayOrder++;
@@ -327,7 +342,7 @@ class ClinicCreationService {
         .query(`
           SELECT TOP 1 PhotoURL FROM ClinicPhotos 
           WHERE ClinicID = @clinicId 
-          ORDER BY IsPrimary DESC, DisplayOrder ASC
+          ORDER BY ${primaryPhotoOrderSql(hasProvenance)}
         `);
 
       if (primaryPhotoResult.recordset.length > 0) {

@@ -9,14 +9,18 @@
  * Soft-deleted clinics (present in DeletedClinics) are excluded.
  *
  * DB only. Reads cached columns; never calls Google. The photo URL is built
- * by resolvePrimaryPhotoUrl, which only formats a URL on our own proxy and
+ * by resolveClinicPrimaryPhotoUrl, which only formats a URL on our own proxy and
  * fetches nothing. Two set-based queries, not one per clinic: the database is
  * Azure SQL Basic (5 DTU).
  */
 
 const { mergeAddressForResponse } = require('../utils/addressUtils');
 const { normalizeCategory } = require('../utils/categoryNormalizer');
-const { resolvePrimaryPhotoUrl } = require('../utils/photoUrl');
+const {
+  primaryPhotoSubquery,
+  resolveClinicPrimaryPhotoUrl,
+  tableHasPhotoProvenance
+} = require('./primaryPhoto');
 const {
   proceduresTableHasPriceUnitColumn,
   innerProcedurePriceUnitSelectSql
@@ -37,15 +41,11 @@ const PRICED_CLINICS_SQL = `
   GROUP BY ClinicID
   HAVING COUNT(*) >= ${MIN_PRICED_PROCEDURES}`;
 
-const CLINICS_SQL = `
+function clinicsSql(hasProvenance) {
+  return `
   WITH photos AS (
     SELECT ClinicID, COUNT(*) AS n, MAX(LastUpdated) AS PhotosLastUpdated
     FROM ClinicPhotos GROUP BY ClinicID
-  ),
-  primaryPhoto AS (
-    SELECT ClinicID, PhotoID, PhotoReference, PhotoURL,
-      ROW_NUMBER() OVER (PARTITION BY ClinicID ORDER BY IsPrimary DESC, DisplayOrder ASC) AS RowNum
-    FROM ClinicPhotos
   )
   SELECT
     c.ClinicID,
@@ -80,12 +80,16 @@ const CLINICS_SQL = `
   JOIN photos ON photos.ClinicID = c.ClinicID AND photos.n >= ${MIN_PHOTOS}
   LEFT JOIN GooglePlacesData g ON g.ClinicID = c.ClinicID
   LEFT JOIN Locations l ON l.LocationID = c.LocationID
-  LEFT JOIN primaryPhoto cp ON cp.ClinicID = c.ClinicID AND cp.RowNum = 1
+  LEFT JOIN ${primaryPhotoSubquery(hasProvenance)} cp ON cp.ClinicID = c.ClinicID AND cp.RowNum = 1
   WHERE c.GoogleRating IS NOT NULL
     AND NOT EXISTS (
       SELECT 1 FROM DeletedClinics dc WHERE dc.OriginalClinicID = c.ClinicID
     )
   ORDER BY c.ClinicID`;
+}
+
+// The query as it runs before the provenance migration.
+const CLINICS_SQL = clinicsSql(false);
 
 // Same de-duplication as GET /api/clinics/:clinicId/procedures (one row per
 // name + category), restricted to clinics that can pass the bar.
@@ -202,14 +206,7 @@ function buildIndexableClinics(clinicRows, procedureRows, { baseURL } = {}) {
       description: trimOrNull(c.Description),
       // A URL on our photo proxy (or a stored non-Google URL). Formatting it
       // calls nothing; whoever fetches it pays for a cache miss.
-      photoUrl: resolvePrimaryPhotoUrl({
-        baseURL,
-        photoId: c.PrimaryPhotoID,
-        photoReference: c.PrimaryPhotoReference,
-        photoUrl: c.PrimaryPhotoURL,
-        googlePhoto: c.GooglePhoto,
-        size: 'medium'
-      }),
+      photoUrl: resolveClinicPrimaryPhotoUrl(c, { baseURL, size: 'medium' }),
       procedures
     });
   }
@@ -220,7 +217,8 @@ async function fetchIndexableClinics(pool, { baseURL } = {}) {
   const hasPriceUnit = await proceduresTableHasPriceUnitColumn(pool);
   const hasIsPromotional = await proceduresTableHasIsPromotionalColumn(pool);
   // Sequential, not parallel: two queries, one at a time, on a 5-DTU database.
-  const clinicResult = await pool.request().query(CLINICS_SQL);
+  const hasProvenance = await tableHasPhotoProvenance(pool);
+  const clinicResult = await pool.request().query(clinicsSql(hasProvenance));
   const procedureResult = await pool
     .request()
     .query(proceduresSql(
@@ -234,6 +232,7 @@ module.exports = {
   MIN_PRICED_PROCEDURES,
   MIN_PHOTOS,
   CLINICS_SQL,
+  clinicsSql,
   proceduresSql,
   buildIndexableClinics,
   fetchIndexableClinics

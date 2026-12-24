@@ -4,6 +4,7 @@
  */
 
 const { db, sql } = require('../../db');
+const { tableHasPhotoProvenance, provenanceSql, provenanceOfRow } = require('../../utils/photoProvenance');
 
 class ClinicDeletionService {
   /**
@@ -147,6 +148,8 @@ class ClinicDeletionService {
         SELECT * FROM ClinicPhotos WHERE ClinicID = @clinicId
       `);
 
+      const archiveProvenance = await tableHasPhotoProvenance(transaction, 'DeletedClinicPhotos', { forWrite: true });
+
       for (const photo of photos.recordset) {
         const insertPhotoRequest = new sql.Request(transaction);
         insertPhotoRequest.input('deletedClinicID', sql.Int, deletedClinicId);
@@ -161,14 +164,16 @@ class ClinicDeletionService {
         insertPhotoRequest.input('displayOrder', sql.Int, photo.DisplayOrder);
         insertPhotoRequest.input('lastUpdated', sql.DateTime, photo.LastUpdated);
 
+        const archived = provenanceSql(insertPhotoRequest, archiveProvenance, provenanceOfRow(photo));
+
         await insertPhotoRequest.query(`
           INSERT INTO DeletedClinicPhotos (
             DeletedClinicID, OriginalClinicID, PhotoReference, PhotoURL, Width, Height,
-            AttributionText, AttributionURL, IsPrimary, DisplayOrder, LastUpdated
+            AttributionText, AttributionURL, IsPrimary, DisplayOrder, LastUpdated${archived.columns}
           )
           VALUES (
             @deletedClinicID, @originalClinicID, @photoReference, @photoURL, @width, @height,
-            @attributionText, @attributionURL, @isPrimary, @displayOrder, @lastUpdated
+            @attributionText, @attributionURL, @isPrimary, @displayOrder, @lastUpdated${archived.values}
           )
         `);
       }
@@ -358,6 +363,8 @@ class ClinicDeletionService {
         SELECT * FROM DeletedClinicPhotos WHERE DeletedClinicID = @deletedClinicID
       `);
 
+      const restoreProvenance = await tableHasPhotoProvenance(transaction, 'ClinicPhotos', { forWrite: true });
+
       for (const photo of photos.recordset) {
         const restorePhotoRequest = new sql.Request(transaction);
         restorePhotoRequest.input('clinicID', sql.Int, newClinicId);
@@ -371,14 +378,16 @@ class ClinicDeletionService {
         restorePhotoRequest.input('displayOrder', sql.Int, photo.DisplayOrder);
         restorePhotoRequest.input('lastUpdated', sql.DateTime, photo.LastUpdated);
 
+        const restored = provenanceSql(restorePhotoRequest, restoreProvenance, provenanceOfRow(photo));
+
         await restorePhotoRequest.query(`
           INSERT INTO ClinicPhotos (
             ClinicID, PhotoReference, PhotoURL, Width, Height,
-            AttributionText, AttributionURL, IsPrimary, DisplayOrder, LastUpdated
+            AttributionText, AttributionURL, IsPrimary, DisplayOrder, LastUpdated${restored.columns}
           )
           VALUES (
             @clinicID, @photoReference, @photoURL, @width, @height,
-            @attributionText, @attributionURL, @isPrimary, @displayOrder, @lastUpdated
+            @attributionText, @attributionURL, @isPrimary, @displayOrder, @lastUpdated${restored.values}
           )
         `);
       }

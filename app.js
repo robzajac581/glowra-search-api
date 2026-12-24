@@ -100,9 +100,14 @@ const {
   isGooglePhotoReference,
   buildGooglePhotoUrl,
   isDirectlyServablePhotoUrl,
-  redactApiKey,
-  resolvePrimaryPhotoUrl
+  redactApiKey
 } = require('./utils/photoUrl');
+// Which photo is a clinic's primary one is decided in one place (GLO-80).
+const {
+  primaryPhotoSubquery,
+  resolveClinicPrimaryPhotoUrl,
+  tableHasPhotoProvenance
+} = require('./services/primaryPhoto');
 
 // Ensure cache directory exists
 (async () => {
@@ -274,6 +279,7 @@ app.get('/api/photos/clinic/:clinicId', async (req, res) => {
 
     const request = pool.request();
     request.input('clinicId', sql.Int, parseInt(clinicId));
+    const hasProvenance = await tableHasPhotoProvenance(pool);
 
     // Fetch the photo *inputs* for this clinic's primary photo. Note what is
     // not selected: a ready-made URL. PhotoURL is still read, but only as the
@@ -289,11 +295,7 @@ app.get('/api/photos/clinic/:clinicId', async (req, res) => {
         g.Photo as GooglePhoto
       FROM Clinics c
       LEFT JOIN GooglePlacesData g ON c.ClinicID = g.ClinicID
-      LEFT JOIN (
-        SELECT ClinicID, PhotoID, PhotoReference, PhotoURL,
-          ROW_NUMBER() OVER (PARTITION BY ClinicID ORDER BY IsPrimary DESC, DisplayOrder ASC) as RowNum
-        FROM ClinicPhotos
-      ) cp ON c.ClinicID = cp.ClinicID AND cp.RowNum = 1
+      LEFT JOIN ${primaryPhotoSubquery(hasProvenance)} cp ON c.ClinicID = cp.ClinicID AND cp.RowNum = 1
       WHERE c.ClinicID = @clinicId
     `);
 
@@ -947,14 +949,11 @@ app.get('/api/clinics/search-index', async (req, res) => {
 
     // PhotoID and PhotoReference come along because the primary photo URL is
     // now built at serve time rather than read out of PhotoURL - see
-    // resolvePrimaryPhotoUrl below and utils/photoUrl.js for why.
+    // resolveClinicPrimaryPhotoUrl below and utils/photoUrl.js for why.
+    const hasProvenance = await tableHasPhotoProvenance(pool);
     const primaryPhotoJoin = `
       LEFT JOIN GooglePlacesData g ON c.ClinicID = g.ClinicID
-      LEFT JOIN (
-        SELECT ClinicID, PhotoID, PhotoReference, PhotoURL,
-          ROW_NUMBER() OVER (PARTITION BY ClinicID ORDER BY IsPrimary DESC, DisplayOrder ASC) as RowNum
-        FROM ClinicPhotos
-      ) cp ON c.ClinicID = cp.ClinicID AND cp.RowNum = 1`;
+      LEFT JOIN ${primaryPhotoSubquery(hasProvenance)} cp ON c.ClinicID = cp.ClinicID AND cp.RowNum = 1`;
 
     const clinicNameSearch = clinicName && clinicName.trim() ? clinicName.trim() : null;
 
@@ -1116,14 +1115,7 @@ app.get('/api/clinics/search-index', async (req, res) => {
         // for Google photos, the stored URL for user uploads and keyless
         // Street View thumbnails, null when there is neither. The API key
         // never appears in this payload.
-        photoURL: resolvePrimaryPhotoUrl({
-          baseURL,
-          photoId: row.PrimaryPhotoID,
-          photoReference: row.PrimaryPhotoReference,
-          photoUrl: row.PrimaryPhotoURL,
-          googlePhoto: row.GooglePhoto,
-          size: 'medium'
-        }),
+        photoURL: resolveClinicPrimaryPhotoUrl(row, { baseURL, size: 'medium' }),
         galleryPhotos: galleryPhotosMap.get(row.ClinicID) || null,
         procedures: []
       });
@@ -1789,6 +1781,7 @@ app.get('/api/clinics/nearby-top-rated', async (req, res) => {
     // Query to get top-rated clinics with distance calculation
     // Uses Haversine formula for distance calculation
     // Excludes clinics without photos from any source (temporary filter until photo data is complete)
+    const hasProvenance = await tableHasPhotoProvenance(pool);
     const result = await request.query(`
       SELECT TOP (@limit)
         c.ClinicID,
@@ -1806,7 +1799,7 @@ app.get('/api/clinics/nearby-top-rated', async (req, res) => {
         c.Website,
         -- Photo inputs, not a URL: stored Photo/PhotoURL strings carry a
         -- stale baked-in API key, so Google answers with its "map error"
-        -- image. Resolved in JS via resolvePrimaryPhotoUrl, same as search-index.
+        -- image. Resolved in JS via resolveClinicPrimaryPhotoUrl, same as search-index.
         cp.PhotoID as PrimaryPhotoID,
         cp.PhotoReference as PrimaryPhotoReference,
         cp.PhotoURL as PrimaryPhotoURL,
@@ -1835,11 +1828,7 @@ app.get('/api/clinics/nearby-top-rated', async (req, res) => {
       FROM Clinics c
       LEFT JOIN GooglePlacesData g ON c.ClinicID = g.ClinicID
       LEFT JOIN Locations l ON c.LocationID = l.LocationID
-      LEFT JOIN (
-        SELECT ClinicID, PhotoID, PhotoReference, PhotoURL,
-          ROW_NUMBER() OVER (PARTITION BY ClinicID ORDER BY IsPrimary DESC, DisplayOrder ASC) as RowNum
-        FROM ClinicPhotos
-      ) cp ON c.ClinicID = cp.ClinicID AND cp.RowNum = 1
+      LEFT JOIN ${primaryPhotoSubquery(hasProvenance)} cp ON c.ClinicID = cp.ClinicID AND cp.RowNum = 1
       WHERE 
         c.GoogleRating >= 4.0
         AND c.Latitude IS NOT NULL
@@ -1903,14 +1892,7 @@ app.get('/api/clinics/nearby-top-rated', async (req, res) => {
         reviewCount: clinic.GoogleReviewCount,
         category: normalizeCategory(clinic.ClinicCategory),
         description: clinic.Description,
-        photoURL: resolvePrimaryPhotoUrl({
-          baseURL,
-          photoId: clinic.PrimaryPhotoID,
-          photoReference: clinic.PrimaryPhotoReference,
-          photoUrl: clinic.PrimaryPhotoURL,
-          googlePhoto: clinic.GooglePhoto,
-          size: 'medium'
-        }),
+        photoURL: resolveClinicPrimaryPhotoUrl(clinic, { baseURL, size: 'medium' }),
         location: {
           latitude: clinic.Latitude,
           longitude: clinic.Longitude

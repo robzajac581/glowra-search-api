@@ -12,6 +12,7 @@
 
 const { sql, db } = require('../db');
 const { fetchPlacePhotos } = require('../utils/googlePlaces');
+const { tableHasPhotoProvenance, provenanceSql, googleProvenance } = require('../utils/photoProvenance');
 
 // Configuration
 const MAX_PHOTOS_PER_CLINIC = process.env.MAX_PHOTOS_PER_CLINIC || 20;
@@ -45,6 +46,8 @@ async function fetchPhotosForClinic(pool, clinicId, clinicName, placeId, maxPhot
     // Limit to max photos per clinic
     const photosToStore = photos.slice(0, maxPhotos);
     
+    const hasProvenance = await tableHasPhotoProvenance(pool, 'ClinicPhotos', { forWrite: true });
+
     // Delete existing photos for this clinic
     await pool.request()
       .input('clinicId', sql.Int, clinicId)
@@ -60,7 +63,9 @@ async function fetchPhotosForClinic(pool, clinicId, clinicName, placeId, maxPhot
         ? photo.attributions.join('; ').replace(/<[^>]*>/g, '') // Strip HTML tags
         : null;
       
-      await pool.request()
+      const request = pool.request();
+      const provenance = provenanceSql(request, hasProvenance, googleProvenance(photo.urls.large));
+      await request
         .input('clinicId', sql.Int, clinicId)
         .input('photoReference', sql.NVarChar(1000), photo.reference)
         .input('photoURL', sql.NVarChar(2000), photo.urls.large)
@@ -72,10 +77,10 @@ async function fetchPhotosForClinic(pool, clinicId, clinicName, placeId, maxPhot
         .query(`
           INSERT INTO ClinicPhotos (
             ClinicID, PhotoReference, PhotoURL, Width, Height, 
-            AttributionText, IsPrimary, DisplayOrder, LastUpdated
+            AttributionText, IsPrimary, DisplayOrder, LastUpdated${provenance.columns}
           ) VALUES (
             @clinicId, @photoReference, @photoURL, @width, @height,
-            @attributionText, @isPrimary, @displayOrder, GETDATE()
+            @attributionText, @isPrimary, @displayOrder, GETDATE()${provenance.values}
           )
         `);
       

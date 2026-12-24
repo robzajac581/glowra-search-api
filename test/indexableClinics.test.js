@@ -138,7 +138,7 @@ test('fetch runs a fixed number of queries, sequentially, regardless of clinic c
   };
   const out = await fetchIndexableClinics(pool, { baseURL: BASE });
   assert.strictEqual(out.length, 2);
-  assert.ok(queries.length <= 4, `expected <= 4 queries, got ${queries.length}`);
+  assert.ok(queries.length <= 5, `expected <= 5 queries, got ${queries.length}`); // 3 column checks (cold cache) + 2
   assert.strictEqual(maxInFlight, 1);
 });
 
