@@ -50,6 +50,7 @@ made before 2026-11-12 that photos were the main cost were wrong.
 | Code | Photo proxy stops calling Google after **500 fetches per rolling 24h** (`GOOGLE_PHOTO_FETCH_LIMIT`), serving stale cache or a 503 placeholder. The count is persisted hourly in `dbo.GooglePhotoFetchBuckets`, so deploys don't reset it. | `utils/googlePhotoBudget.js`, `utils/googlePhotoBudgetStore.js` |
 | Code | **Who triggers photo fetches:** each billed photo fetch logs one `[photo-fetch]` line with the caller's user agent and `Sec-Fetch-Dest` header (no IP). Search the Render application logs for `[photo-fetch]`. `/robots.txt` on the API host asks crawlers to stay out of `/api/photos/`. | `utils/photoCallerLog.js`, `app.js` |
 | Code | **No billed photo fetches for outdated desktop browsers:** callers claiming desktop Chrome or Edge below version 132 get saved photos or the placeholder, never a Google call. This targets a scraper seen 2026-12-24. Each refusal logs a `[photo-blocked]` line. Raise or turn off with `PHOTO_MIN_CHROME_VERSION` (0 = off). | `utils/outdatedBrowser.js` |
+| Code | **Photo cache:** fetched images are kept 7 days, so repeat views cost nothing. Kept under **1.5 GB** (`PHOTO_CACHE_MAX_MB`, default 1536) by deleting the least recently used images. On Render the folder is wiped on every deploy unless `PHOTO_CACHE_DIR` points at a persistent disk, see "Keeping the photo cache across deploys" below (GLO-77). | `utils/photoCache.js` |
 | Google | **Daily quota: 600 requests/day** on legacy Places (`billable_default`, `1/d/{project}`). Was unlimited, then 1,200. Over it, Google returns errors and the site degrades. Sundays used to land near it (593 on 2026-12-13) because of the weekly photo refresh; that refresh is gone (GLO-144), so a worst day is now 100 ratings + 50 photo refreshes + 500 photo fetches, which is over the quota only if both caps and the photo budget all max out together. | Consumer quota override on the project (set via Cloud Quotas) |
 | Google | **Budget alert $60/month**, emailing billing admins at 50/90/100/150% ($30/$54/$60/$90). | Billing → Budgets & caps |
 | Ops | **Weekly report** every Monday ~9am: call counts, month-to-date cost estimate, flags. Read-only. | `scripts/googleSpendReport.py`; scheduled task `glowra-google-spend-weekly` on Rob's Mac |
@@ -124,6 +125,32 @@ Live photo-budget usage: `GET https://glowra-search-api.onrender.com/api/health/
   Service Usage API (`consumerQuotaMetrics/places-backend.googleapis.com%2Fbillable_default/limits/%2Fd%2Fproject/consumerOverrides`).
 - **Budget**: Console → Billing → Budgets & caps → "$60 Monthly Budget Alert".
 
+## Keeping the photo cache across deploys (GLO-77)
+
+**Not set up as of 2026-12-24.** The code supports it; the disk needs Rob. Until
+then every deploy empties the cache and photos are fetched from Google again as
+people view them.
+
+1. **Decide first:** Google's Places terms don't permit storing photo content.
+   The existing 7-day cache is already outside that, and a disk makes the copies
+   durable. The disk doesn't change the 7-day lifetime, though expired copies
+   stay on it as a fallback until they are evicted.
+2. Check Render's docs on whether a service with a disk has short downtime
+   during deploys.
+3. Render → `glowra-search-api` → Disks: add a 2 GB disk, for example at
+   `/var/data/photo-cache`. Estimated at about $0.50/month; check the price shown.
+4. Set the env var `PHOTO_CACHE_DIR` to exactly that mount path. A path outside
+   the mount is still wiped on deploy.
+5. Leave `PHOTO_CACHE_MAX_MB` unset for a 2 GB disk. For another size, keep it
+   at about 75% of the disk.
+6. To confirm: view a clinic page in a browser and note a photo with
+   `X-Cache: HIT` in the network tab. Redeploy and reload with the browser cache
+   off; it should still be a `HIT`.
+
+If a save fails (disk full or missing) visitors still get the photo, but it is
+fetched from Google again next time. Search the Render logs for `[photo-cache]`.
+Eviction only deletes files this cache wrote, directly inside `PHOTO_CACHE_DIR`.
+
 ## History
 
 - 2026-10-07: API key leak via stored photo URLs; key rotated (GLO-88).
@@ -135,3 +162,5 @@ Live photo-budget usage: `GET https://glowra-search-api.onrender.com/api/health/
   clinic only when a reference breaks, capped at 50/day (GLO-144).
 - 2026-12-24: nightly rating refresh removed; ratings refresh when a clinic is
   viewed, at most once per 30 days, capped at 100/day (GLO-145).
+- 2026-12-24: photo cache folder configurable and size-limited, ready for a
+  persistent disk (GLO-77). The disk itself is not set up.
