@@ -11,6 +11,7 @@
 
 const { resolvePrimaryPhotoUrl } = require('../utils/photoUrl');
 const { tableHasPhotoProvenance } = require('../utils/photoProvenance');
+const { visiblePhotoSql } = require('../utils/hiddenPhotos');
 
 // Best first.
 const SOURCE_RUNGS = ['owner', 'site_og', 'site_logo', 'mapillary', 'stock', 'google'];
@@ -33,6 +34,7 @@ function primaryPhotoSubquery(hasProvenance) {
         SELECT ClinicID, PhotoID, PhotoReference, PhotoURL,
           ROW_NUMBER() OVER (PARTITION BY ClinicID ORDER BY ${primaryPhotoOrderSql(hasProvenance)}) as RowNum
         FROM ClinicPhotos
+        WHERE ${visiblePhotoSql()}
       )`;
 }
 
