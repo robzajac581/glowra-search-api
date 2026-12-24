@@ -129,7 +129,9 @@ function run(text, p) {
     store.photos = store.photos.filter((r) => r.ClinicID !== p.clinicId || !drops.has(kind(r)));
     return rows([]);
   }
-  if (q.startsWith('SELECT TOP 1 PhotoID FROM ClinicPhotos')) return rows(store.photos.filter((r) => r.ClinicID === p.clinicId && kind(r) === 'google'));
+  if (q.startsWith('SELECT TOP 1 PhotoID FROM ClinicPhotos')) return rows(store.photos.filter((r) => r.ClinicID === p.clinicId));
+  if (q.startsWith('SELECT PlaceID FROM Clinics')) return rows([{ PlaceID: store.placeId }]);
+  if (q.startsWith('UPDATE Clinics') && p.placeID) { store.placeId = p.placeID; return rows([]); }
   if (q.includes('WHERE PhotoID = @photoId')) return rows(store.photos.filter((r) => r.PhotoID === p.photoId));
   if (q.includes('PrimaryPhotoReference')) {
     return rows(store.photos.slice(0, 1).map((r) => ({ ClinicID: r.ClinicID, PrimaryPhotoID: r.PhotoID, PrimaryPhotoReference: r.PhotoReference, PrimaryPhotoURL: r.PhotoURL })));
@@ -393,6 +395,31 @@ test('blockSite covers every later photo from that website', async () => {
   assert.equal(later.json.code, 'photo_blocked');
 });
 
+test('blockSite never takes other businesses down with it', async () => {
+  const takeDown = (body) => call('POST', `${ADMIN}/photo-takedowns`, { reason: 'Complaint', blockSite: true, ...body });
+  const photoOn = (name, pageUrl) => publish({ photoData: dataUrl(jpeg(name)), sourceUrl: `https://cdn.example/${name}.jpg`, pageUrl });
+
+  for (const [i, page] of ['https://www.vagaro.com/spa-one', 'https://book.squareup.com/x', 'https://spa.wixsite.com/home'].entries()) {
+    const row = await photoOn(`shared${i}`, page);
+    const res = await takeDown({ photoId: row.PhotoID });
+    assert.equal(res.status, 409, page);
+    assert.equal(res.json.code, 'shared_site');
+  }
+  assert.equal(store.photos.length, 3);
+  assert.equal(store.blocks.length, 0);
+
+  // Any other host with photos on another clinic needs a second, explicit yes.
+  const first = await photoOn('one', 'https://unlisted-booking.example/one');
+  const second = await photoOn('two', 'https://unlisted-booking.example/two');
+  second.ClinicID = 78;
+  const refused = await takeDown({ photoId: first.PhotoID });
+  assert.equal(refused.json.code, 'site_has_other_photos');
+  assert.equal(store.photos.length, 5);
+  const meant = await takeDown({ photoId: first.PhotoID, includeOtherClinics: true });
+  assert.deepEqual(meant.json.clinicIds, [first.ClinicID, 78]);
+  assert.equal(store.photos.length, 3);
+});
+
 test('a photo that is not live can be blocked by its address', async () => {
   const res = await call('POST', `${ADMIN}/photo-takedowns`, { sourceUrl: IMAGE_URL, reason: 'Complaint' });
   assert.equal(res.status, 200);
@@ -409,34 +436,106 @@ test('a block made after attaching still stops approval', async () => {
   assert.equal(store.photos.length, 0);
 });
 
-test('approving an edit of an existing clinic keeps its website photo and its Google photos', async () => {
-  const site = { PhotoID: 1, ClinicID: 5, PhotoReference: sitePhoto.siteImageReference('b'.repeat(64)), PhotoURL: '' };
-  const google = { PhotoID: 2, ClinicID: 5, PhotoReference: 'A'.repeat(60), PhotoURL: 'x' };
-  const upload = { PhotoID: 3, ClinicID: 5, PhotoReference: 'user-upload-1-0', PhotoURL: 'https://x.example/u.jpg' };
-  const ids = () => store.photos.map((r) => r.PhotoID).filter((id) => id < 10);
-  const merge = async (existing, photoSource, photos = []) => {
-    store.photos = [...existing];
-    const draftId = addDraft({ DuplicateClinicID: 5 });
-    photos.forEach((p) => store.draftPhotos.push({ DraftID: draftId, PhotoType: 'clinic', ...p }));
-    if (photoSource === 'attach') await attach(draftId);
-    assert.equal((await approve(draftId, { photoSource: photoSource === 'attach' ? 'user' : photoSource })).status, 200);
-  };
-  const userPhoto = { Source: 'user', PhotoURL: 'https://x.example/new.jpg' };
-  const googlePhoto = { Source: 'google', PhotoURL: 'https://maps.googleapis.com/maps/api/place/photo?photoreference=abc' };
+// An existing clinic (5) with PlaceID "place-a" and one photo of each kind.
+const site = { PhotoID: 1, ClinicID: 5, PhotoReference: sitePhoto.siteImageReference('b'.repeat(64)), PhotoURL: '' };
+const google = { PhotoID: 2, ClinicID: 5, PhotoReference: 'A'.repeat(60), PhotoURL: 'x' };
+const upload = { PhotoID: 3, ClinicID: 5, PhotoReference: 'user-upload-1-0', PhotoURL: 'https://x.example/u.jpg' };
+const userPhoto = { Source: 'user', PhotoURL: 'https://x.example/new.jpg' };
+const googlePhoto = { Source: 'google', PhotoURL: 'https://maps.googleapis.com/maps/api/place/photo?photoreference=abc' };
 
-  await merge([site, google, upload], 'google');
-  assert.deepEqual(ids(), [1, 2, 3], 'nothing to replace them with');
-  await merge([site], 'google');
-  assert.deepEqual(ids(), [1], 'the only photo is not lost');
-  await merge([site, google, upload], 'google', [googlePhoto]);
-  assert.deepEqual(ids(), [1]);
-  await merge([site, google, upload], 'both', [userPhoto]);
-  assert.deepEqual(ids(), [1, 2]);
-  await merge([site, google, upload], 'user', [userPhoto]);
-  assert.deepEqual(ids(), [1]);
-  await merge([site, google, upload], 'attach');
-  assert.deepEqual(ids(), [2, 3], 'a new website photo replaces only the old one');
+/** Approve an edit of clinic 5 and return which of its photos survived. */
+async function approveEdit(existing, photoSource, { photos = [], placeId = 'place-a', attachSite = false } = {}) {
+  store.photos = [...existing];
+  store.placeId = 'place-a';
+  outsideCalls = [];
+  const draftId = addDraft({ DuplicateClinicID: 5, PlaceID: placeId });
+  photos.forEach((p) => store.draftPhotos.push({ DraftID: draftId, PhotoType: 'clinic', ...p }));
+  if (attachSite) assert.equal((await attach(draftId)).status, 200);
+  const res = await approve(draftId, { photoSource, ratingSource: 'manual' });
+  assert.equal(res.status, 200);
+  return store.photos.map((r) => r.PhotoID).filter((id) => id < 10);
+}
+
+test('approving an edit replaces only the kinds of photo it brings, and calls no one', async () => {
+  const all = [site, google, upload];
+  const cases = [
+    ['google', {}, [1, 2, 3]],
+    ['both', {}, [1, 2, 3]],
+    ['user', {}, [1, 2, 3]],
+    ['google', { photos: [googlePhoto] }, [1, 3]],
+    ['both', { photos: [userPhoto] }, [1, 2]],
+    ['user', { photos: [userPhoto] }, [1]],
+    ['user', { attachSite: true }, [2, 3]]
+  ];
+  for (const [photoSource, options, kept] of cases) {
+    const label = `${photoSource} ${JSON.stringify(options)}`;
+    assert.deepEqual(await approveEdit(all, photoSource, options), kept, label);
+    assert.deepEqual(outsideCalls, [], label);
+  }
+});
+
+test('a clinic with only its own photo keeps it and costs no Google lookup', async () => {
+  for (const own of [upload, site]) {
+    for (const photoSource of ['google', 'both']) {
+      assert.deepEqual(await approveEdit([own], photoSource), [own.PhotoID]);
+      assert.deepEqual(outsideCalls, []);
+    }
+  }
+  // A draft that brings the clinic's first own photo.
+  await approveEdit([], 'both', { photos: [userPhoto] });
+  await approveEdit([], 'google', { attachSite: true });
   assert.deepEqual(outsideCalls, []);
+
+  // The same on a new clinic with a PlaceID.
+  const draftId = addDraft({ PlaceID: 'place-new' });
+  await attach(draftId);
+  await approve(draftId, { photoSource: 'google', ratingSource: 'manual' });
+  assert.deepEqual(outsideCalls, []);
+});
+
+test('a clinic with no photo at all is still looked up on Google when asked', async () => {
+  await approveEdit([], 'google');
+  assert.equal(outsideCalls.length, 1);
+  // Uploads the reviewer chose not to publish don't count.
+  await approveEdit([], 'google', { photos: [userPhoto] });
+  assert.equal(outsideCalls.length, 1);
+});
+
+test("a changed PlaceID removes the old business's Google photos", async () => {
+  const placeId = 'place-b';
+  assert.deepEqual(await approveEdit([google, upload], 'google', { placeId }), [3]);
+  assert.deepEqual(outsideCalls, [], 'it has its own photo');
+  assert.deepEqual(await approveEdit([google], 'both', { placeId, photos: [userPhoto] }), []);
+  assert.deepEqual(await approveEdit([google], 'user', { placeId, attachSite: true }), []);
+  assert.deepEqual(await approveEdit([google], 'google', { placeId }), []);
+  assert.equal(outsideCalls.length, 1, 'nothing left to show, so the new place is looked up');
+  assert.deepEqual(await approveEdit([google], 'google', { placeId: null }), [2], 'no PlaceID in the draft is no change');
+});
+
+test('an admin edit that only sends back live photos leaves them alone', async () => {
+  const echo = (id, source) => ({ photoUrl: `https://glowra-search-api.onrender.com/api/photos/proxy/${id}?size=large`, source });
+  const photos = [echo(1, 'google'), echo(2, 'google'), echo(3, 'user'), { ...echo(3), photoURL: '/api/photos/clinic/5' }];
+  for (const [token, extra] of [[adminToken, { photoUrl: googlePhoto.PhotoURL, source: 'google' }], [null, { photoUrl: 'https://x.example/n.jpg' }]]) {
+    const before = store.draftPhotos.length;
+    const body = submission([...photos, extra], { flow: 'add_to_existing', existingClinicId: 5 });
+    const res = await call('POST', '/api/clinic-management/submissions', body, token);
+    assert.equal(res.status, 201);
+    assert.equal(res.json.droppedPhotos, 4);
+    assert.equal(store.draftPhotos.length, before + 1, 'the new photo is kept');
+  }
+
+  store.photos = [site, google, upload];
+  store.placeId = 'place-a';
+  const body = submission(photos, { flow: 'add_to_existing', existingClinicId: 5, advanced: { placeID: 'place-a' } });
+  const { json } = await call('POST', '/api/clinic-management/submissions', body);
+  assert.equal((await approve(json.draftId, { photoSource: 'google', ratingSource: 'manual' })).status, 200);
+  assert.deepEqual(store.photos, [site, google, upload]);
+  assert.deepEqual(outsideCalls, []);
+
+  // Drafts saved before this change can still hold such links.
+  const stale = { Source: 'google', PhotoURL: photos[0].photoUrl };
+  assert.deepEqual(await approveEdit([site, google, upload], 'google', { photos: [stale] }), [1, 2, 3]);
+  assert.equal(store.photos.length, 3);
 });
 
 test('before the migration: attaching says so, and approval works as before', async () => {

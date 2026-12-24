@@ -174,6 +174,31 @@ async function attachToDraft(draftId, body) {
   });
 }
 
+/**
+ * Booking, social, directory and site-builder domains where different
+ * businesses can share one host. All their subdomains count too, even where
+ * each is one business: refusing there only means one takedown per photo.
+ */
+const SHARED_DOMAINS = [
+  // Booking
+  'vagaro.com', 'booksy.com', 'fresha.com', 'styleseat.com', 'schedulicity.com', 'mindbodyonline.com',
+  'mindbody.io', 'glossgenius.com', 'joinblvd.com', 'zenoti.com', 'janeapp.com', 'acuityscheduling.com',
+  'as.me', 'calendly.com', 'setmore.com', 'simplybook.me', 'squareup.com', 'square.site', 'zocdoc.com',
+  'aestheticrecord.com', 'patientnow.com', 'myaestheticspro.com', 'mangomint.com', 'phorest.com', 'genbook.com',
+  // Social, link pages and directories
+  'facebook.com', 'fb.com', 'instagram.com', 'tiktok.com', 'linkedin.com', 'youtube.com', 'twitter.com', 'x.com',
+  'linktr.ee', 'beacons.ai', 'bio.site', 'about.me', 'yelp.com', 'google.com', 'goo.gl', 'realself.com',
+  'healthgrades.com', 'groupon.com',
+  // Site builders
+  'wixsite.com', 'wix.com', 'squarespace.com', 'weebly.com', 'wordpress.com', 'godaddysites.com', 'business.site',
+  'myshopify.com', 'webflow.io', 'blogspot.com', 'canva.site', 'carrd.co', 'jimdosite.com', 'webador.com',
+  'site123.me', 'strikingly.com', 'duda.co', 'github.io', 'netlify.app', 'vercel.app', 'web.app'
+];
+
+function isSharedHost(host) {
+  return SHARED_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
 // Everywhere a website photo is recorded.
 const HOLDINGS = [
   {
@@ -185,7 +210,7 @@ const HOLDINGS = [
   {
     table: 'DeletedClinicPhotos',
     id: 'DeletedPhotoID',
-    columns: 'DeletedPhotoID AS RowID, SourceURL, AttributionURL AS PageURL, PhotoReference',
+    columns: 'DeletedPhotoID AS RowID, SourceURL, AttributionURL AS PageURL, PhotoReference, OriginalClinicID AS ClinicID',
     where: "PhotoReference LIKE 'site-image-%'"
   },
   {
@@ -202,8 +227,12 @@ const HOLDINGS = [
  *
  * Name it by `photoId`, or by `sourceUrl` when it is no longer live.
  * `blockSite` also removes and blocks every photo from that clinic's website.
+ * It is refused on hosts that many businesses share, and where it would delete
+ * other clinics' photos unless `includeOtherClinics` says that is meant.
  */
-async function takeDown({ photoId, sourceUrl, blockSite = false, reason, requestedBy } = {}, blockedBy) {
+async function takeDown(
+  { photoId, sourceUrl, blockSite = false, includeOtherClinics = false, reason, requestedBy } = {}, blockedBy
+) {
   const why = optionalText(reason, 'reason', 1000);
   if (!why || !why.trim()) throw invalid('reason is required');
   const complainant = optionalText(requestedBy, 'requestedBy', 255);
@@ -211,6 +240,7 @@ async function takeDown({ photoId, sourceUrl, blockSite = false, reason, request
   if (byId === Boolean(sourceUrl)) throw invalid('Give either photoId or sourceUrl');
   if (byId && (!Number.isInteger(photoId) || photoId < 1)) throw invalid('photoId must be a whole number');
   if (typeof blockSite !== 'boolean') throw invalid('blockSite must be true or false');
+  if (typeof includeOtherClinics !== 'boolean') throw invalid('includeOtherClinics must be true or false');
   if (blockSite && !byId) throw invalid('blockSite needs a photoId');
   const givenUrl = byId ? null : requiredUrl(sourceUrl, 'sourceUrl', 2000);
 
@@ -229,6 +259,20 @@ async function takeDown({ photoId, sourceUrl, blockSite = false, reason, request
     const address = urlKey(target ? target.SourceURL : givenUrl);
     const host = blockSite ? siteHost(target.PageURL) : null;
     if (blockSite && !host) throw invalid("This photo's website is not known, so the site can't be blocked");
+    if (host && isSharedHost(host)) {
+      throw new SitePhotoError(409, 'shared_site',
+        `${host} hosts many businesses, so it can't be blocked as a site. Repeat without blockSite to take down this photo.`);
+    }
+    // No list of shared hosts is complete, and a removal can't be undone.
+    if (host && !includeOtherClinics) {
+      const others = held.filter((row) => siteHost(row.PageURL) === host
+        && row.hash !== target.hash && row.ClinicID !== target.ClinicID);
+      if (others.length > 0) {
+        throw new SitePhotoError(409, 'site_has_other_photos',
+          `Blocking ${host} would also delete ${others.length} other photo(s) from it, on other clinics or drafts. ` +
+          'If they all belong to this business, repeat with includeOtherClinics: true.');
+      }
+    }
 
     // One file can sit at several addresses, and one address can have served
     // several files: match by address (or site), then by every file that finds.

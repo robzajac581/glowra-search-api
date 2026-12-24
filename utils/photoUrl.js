@@ -240,6 +240,20 @@ function photoProxyUrl(baseURL, photoId, size = DEFAULT_PHOTO_SIZE) {
 }
 
 /**
+ * Is this a link to one of our own photo routes? Goes by path, because the host
+ * differs between production, previews and local runs.
+ */
+function isPhotoProxyUrl(value) {
+  if (typeof value !== 'string') return false;
+  try {
+    const { pathname } = new URL(value.trim(), 'https://relative.invalid');
+    return /^\/api\/photos\/(proxy|clinic)\/[^/]+\/?$/i.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Decide what a client should be told to fetch for a clinic's primary photo.
  *
  * Preference order, and why:
@@ -302,5 +316,6 @@ module.exports = {
   containsApiKey,
   isDirectlyServablePhotoUrl,
   photoProxyUrl,
+  isPhotoProxyUrl,
   resolvePrimaryPhotoUrl
 };

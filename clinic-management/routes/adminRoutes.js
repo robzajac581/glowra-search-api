@@ -1868,7 +1868,8 @@ router.put('/drafts/:draftId/site-photo', adminOnly, async (req, res) => {
  *             properties:
  *               photoId: { type: integer, description: The live photo. Give this or sourceUrl }
  *               sourceUrl: { type: string, description: "The image URL, when the photo is not live" }
- *               blockSite: { type: boolean, description: "With photoId: remove and block every photo from that website" }
+ *               blockSite: { type: boolean, description: "With photoId: remove and block every photo from that website. Refused on shared booking and site-builder hosts" }
+ *               includeOtherClinics: { type: boolean, description: "With blockSite: also delete other clinics' photos from that website" }
  *               reason: { type: string }
  *               requestedBy: { type: string, description: Who complained }
  *     responses:

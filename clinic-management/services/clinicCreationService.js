@@ -14,6 +14,7 @@ const {
   siteHost,
   sitePhotosReady
 } = require('../../utils/sitePhoto');
+const { isPhotoProxyUrl } = require('../../utils/photoUrl');
 const { assertNotBlocked, SitePhotoError } = require('./sitePhotoService');
 const draftService = require('./draftService');
 const duplicateDetectionService = require('./duplicateDetectionService');
@@ -31,6 +32,14 @@ const {
 const {
   proceduresTableHasIsPromotionalColumn
 } = require('../../utils/procedureIsPromotionalColumn');
+
+/**
+ * A draft's photos, without echoes of photos already live: a link to our own
+ * photo proxy would go dead as soon as the row behind it is replaced.
+ */
+function publishablePhotos(draft) {
+  return (draft.photos || []).filter((photo) => !isPhotoProxyUrl(photo.photoUrl));
+}
 
 /**
  * Service to convert approved drafts into actual Clinics, Providers, and Procedures
@@ -249,9 +258,10 @@ class ClinicCreationService {
    */
   async handlePhotos(clinicId, draft, photoSource, transaction) {
     // Note: draft.photos is now normalized to camelCase
-    const sitePhoto = draft.photos ? draft.photos.find(isSiteDraftPhoto) : null;
-    const userPhotos = draft.photos ? draft.photos.filter(p => p.source !== 'google' && p !== sitePhoto) : [];
-    const googlePhotosFromDraft = draft.photos ? draft.photos.filter(p => p.source === 'google') : [];
+    const photos = publishablePhotos(draft);
+    const sitePhoto = photos.find(isSiteDraftPhoto);
+    const userPhotos = photos.filter(p => p.source !== 'google' && p !== sitePhoto);
+    const googlePhotosFromDraft = photos.filter(p => p.source === 'google');
     let displayOrder = 0;
 
     const hasProvenance = await tableHasPhotoProvenance(transaction, 'ClinicPhotos', { forWrite: true });
@@ -317,8 +327,9 @@ class ClinicCreationService {
           
           displayOrder++;
         }
-      } else if (draft.placeId) {
-        // Fallback: fetch from Google API if no photos in draft
+      } else if (draft.placeId && !(await this.clinicHasPhotos(clinicId, transaction))) {
+        // Fallback: fetch from Google API (billed), only for a clinic that would
+        // otherwise have no photo at all. Its own photos count (GLO-144).
         try {
           const googlePhotos = await fetchPlacePhotos(draft.placeId);
           
@@ -405,33 +416,27 @@ class ClinicCreationService {
   /**
    * Replace an existing clinic's photos with the ones an approved draft brings.
    *
-   * Kinds the draft doesn't replace are left alone in two cases (GLO-158):
-   *  - The clinic's website photo goes only when the draft brings a new one.
-   *    Otherwise any edit approved with photoSource 'google' would remove it.
-   *  - Google photos stay when the draft brings no Google photos and nothing
-   *    but its website photo, or when Google photos are asked for: we already
-   *    have them, and fetching them again is billed.
+   * The clinic's own photos (uploads, website photo) go only when the draft
+   * brings new ones of the same kind. Google photos go when the draft brings
+   * Google photos, when 'user' uploads take over, or when the PlaceID changed
+   * and they show another business. (GLO-158)
+   *
+   * @param {boolean} placeIdChanged - the draft gives the clinic another PlaceID
    */
-  async replacePhotos(clinicId, draft, photoSource, transaction) {
-    const photos = draft.photos || [];
+  async replacePhotos(clinicId, draft, photoSource, placeIdChanged, transaction) {
+    const photos = publishablePhotos(draft);
     const hasSitePhoto = photos.some(isSiteDraftPhoto);
     const usesUserPhotos = photoSource !== 'google' && photos.some(p => p.source !== 'google' && !isSiteDraftPhoto(p));
     const usesGooglePhotos = photoSource === 'google' || photoSource === 'both';
     if (!hasSitePhoto && !usesUserPhotos && !usesGooglePhotos) return;
 
-    let keepGoogle = !usesUserPhotos && !usesGooglePhotos;
-    if (usesGooglePhotos && !photos.some(p => p.source === 'google')) {
-      const existing = await transaction.request()
-        .input('clinicId', sql.Int, clinicId)
-        .query(`SELECT TOP 1 PhotoID FROM ClinicPhotos WHERE ClinicID = @clinicId AND NOT ${ownPhotoSql()}`);
-      keepGoogle = existing.recordset.length > 0;
-    }
-    const replacesUploads = usesUserPhotos || (usesGooglePhotos && !keepGoogle);
+    const bringsGooglePhotos = usesGooglePhotos && photos.some(p => p.source === 'google');
+    const replacesGoogle = bringsGooglePhotos || placeIdChanged || (usesUserPhotos && !usesGooglePhotos);
 
     const replaced = [
       hasSitePhoto && "PhotoReference LIKE 'site-image-%'",
-      replacesUploads && "PhotoReference LIKE 'user-upload%'",
-      !keepGoogle && `NOT ${ownPhotoSql()}`
+      usesUserPhotos && "PhotoReference LIKE 'user-upload%'",
+      replacesGoogle && `NOT ${ownPhotoSql()}`
     ].filter(Boolean);
     if (replaced.length > 0) {
       await transaction.request()
@@ -439,9 +444,24 @@ class ClinicCreationService {
         .query(`DELETE FROM ClinicPhotos WHERE ClinicID = @clinicId AND (${replaced.join(' OR ')})`);
     }
 
-    // 'none' adds the website photo only.
-    const adds = keepGoogle ? (usesUserPhotos ? 'user' : 'none') : photoSource;
-    await this.handlePhotos(clinicId, draft, adds, transaction);
+    await this.handlePhotos(clinicId, draft, photoSource, transaction);
+  }
+
+  /** Does the clinic have any photo right now, inside this transaction? */
+  async clinicHasPhotos(clinicId, transaction) {
+    const { recordset } = await transaction.request()
+      .input('clinicId', sql.Int, clinicId)
+      .query('SELECT TOP 1 PhotoID FROM ClinicPhotos WHERE ClinicID = @clinicId');
+    return recordset.length > 0;
+  }
+
+  /** Would this draft give the clinic a different PlaceID? Call before updating Clinics. */
+  async changesPlaceId(clinicId, draft, transaction) {
+    if (!draft.placeId) return false;
+    const { recordset } = await transaction.request()
+      .input('clinicId', sql.Int, clinicId)
+      .query('SELECT PlaceID FROM Clinics WHERE ClinicID = @clinicId');
+    return (recordset[0]?.PlaceID || '').trim() !== String(draft.placeId).trim();
   }
 
   /**
@@ -457,6 +477,7 @@ class ClinicCreationService {
     } = options;
     
     const clinicId = draft.duplicateClinicId;
+    const placeIdChanged = await this.changesPlaceId(clinicId, draft, transaction);
     const request = new sql.Request(transaction);
 
     // Update clinic fields (using camelCase from normalized draft)
@@ -539,7 +560,7 @@ class ClinicCreationService {
       `);
     }
 
-    await this.replacePhotos(clinicId, draft, photoSource, transaction);
+    await this.replacePhotos(clinicId, draft, photoSource, placeIdChanged, transaction);
 
     // Add new providers if they don't exist (using camelCase from normalized draft)
     if (draft.providers && draft.providers.length > 0) {

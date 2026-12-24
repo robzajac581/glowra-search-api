@@ -519,7 +519,9 @@ PlaceID and makes no Google calls.
 **Takedown:** `POST /api/clinic-management/admin/photo-takedowns` with `photoId` (or `sourceUrl`),
 `reason` and `requestedBy`. It deletes the photo from live clinics, restorable deleted clinics and
 drafts, and logs a row in `ClinicPhotoBlocks` that refuses the same file or address later. Add
-`blockSite: true` to refuse everything from that website. It can't be undone. Browsers may show their
+`blockSite: true` to refuse everything from that website; it is not allowed on booking, social and
+site-builder hosts that many businesses share, and asks for `includeOtherClinics: true` before
+deleting other clinics' photos. It can't be undone. Browsers may show their
 own copy for up to a day. A clinic left with no photo drops out of search.
 
 Tables: `migrations/addSitePhotos.sql`. Until it is run, attaching answers 503.

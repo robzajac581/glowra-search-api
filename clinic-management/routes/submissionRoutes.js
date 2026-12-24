@@ -149,6 +149,9 @@ function isAdminRequest(req) {
  *                 duplicateWarning:
  *                   type: object
  *                   nullable: true
+ *                 droppedPhotos:
+ *                   type: integer
+ *                   description: Photos left out because they claim a source this caller may not use, or are already live
  *       400:
  *         description: Validation error
  *         content:
