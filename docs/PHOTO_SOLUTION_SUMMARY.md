@@ -234,9 +234,9 @@ node scripts/fetchClinicPhotos.js
 - Photos are static assets
 
 **Frequency Guide**:
-- **Ratings**: Daily ✅ (you already do this)
+- **Ratings**: refreshed when a clinic is viewed, not scheduled
 - **Photos**: Weekly or monthly ✅
-- **Reviews**: Daily ✅ (you already do this)
+- **Reviews**: not refreshed automatically
 
 ### Automation
 

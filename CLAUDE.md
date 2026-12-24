@@ -70,8 +70,7 @@ Detailed rules live in `.cursorrules` and apply to Claude Code equally. The most
 
 Google Places is the only per-request bill. It was ~$250/month until 2026-11-12, driven by a
 daily rating refresh, not photos. **Read `docs/GOOGLE_PLACES_COSTS.md` first.** It covers which
-Google account owns billing (rob.glowra@gmail.com), the controls in place (monthly per-clinic
-rating refresh, photos refreshed only when broken (max 50/day), 500/day photo budget, 600/day Google quota, $60 budget alert, weekly report),
+Google account owns billing (rob.glowra@gmail.com), the controls in place (ratings refreshed only when a clinic is viewed (monthly per clinic, max 100/day), photos refreshed only when broken (max 50/day), 500/day photo budget, 600/day Google quota, $60 budget alert, weekly report),
 and the traps (`/api/admin/refresh-*` bill per clinic and need `X-API-Key`; never start the server
 against prod without `DISABLE_SCHEDULED_JOBS=true`). Any loop over all clinics costs ~$0.022 per clinic:
 estimate it, and get Rob's approval for anything over $50. Check spend with

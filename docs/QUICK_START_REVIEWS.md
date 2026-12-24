@@ -15,7 +15,7 @@ curl http://localhost:3001/api/clinics/9 | jq '.reviews'
 
 - **130 clinics** with fresh Google data
 - **~90% have review text** (up to 5 reviews each)
-- **Automatic daily refresh** at 2 AM EST
+- **Rating refresh on view** (at most monthly per clinic)
 - **Manual refresh available** via admin endpoint
 
 ## API Response Format
@@ -43,10 +43,10 @@ curl http://localhost:3001/api/clinics/9 | jq '.reviews'
 
 ✅ **Already configured and running**
 
-- **Location:** `jobs/ratingRefresh.js`
-- **Schedule:** Daily at 2:00 AM
-- **Status:** Active
-- **No action needed**
+- **Location:** `utils/ratingRefreshOnView.js`
+- **When:** a clinic is viewed and its rating is more than 30 days old or missing
+- **Updates:** rating and review count only; stored review text is not refreshed
+- **Limits and costs:** [GOOGLE_PLACES_COSTS.md](GOOGLE_PLACES_COSTS.md)
 
 ## Manual Refresh (if needed)
 

@@ -1,5 +1,6 @@
 // GLO-144: nothing scheduled refreshes every clinic's Google photos any more:
-// not the nightly cron on a Sunday, and not the startup "overdue" check.
+// not a cron job on a Sunday, and not the startup "overdue" check.
+// GLO-145: nothing scheduled refreshes ratings either.
 const { test, describe, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -25,7 +26,7 @@ db.getConnection = async () => ({
       async query(text) {
         statements.push(text.replace(/\s+/g, ' ').trim());
         if (text.includes('SELECT TOP 1 LastUpdated')) return { recordset: [{ LastUpdated: STALE }] };
-        return { recordset: [] }; // no stale ratings, no clinics
+        return { recordset: [] }; // no clinics
       }
     };
     return req;
@@ -63,7 +64,7 @@ describe('no scheduled full photo refresh', () => {
     assert.equal(googleCalls, 0);
   });
 
-  test('the nightly cron on a Sunday does not refresh photos', async () => {
+  test('no cron job calls Google or lists clinics, even on a Sunday', async () => {
     // Freeze "now" at Sunday 2026-12-27 02:00 local, and swallow the 10s
     // startup timer, by hand: node:test's mock.timers API differs across the
     // Node versions CI and laptops run.
@@ -78,17 +79,15 @@ describe('no scheduled full photo refresh', () => {
     try {
       assert.equal(new Date().getDay(), 0, 'test clock should be a Sunday');
 
-      job.initRatingRefreshJob();
-      const nightly = scheduled.find((s) => s.expr === '0 2 * * *');
-      assert.ok(nightly, 'nightly job should be scheduled');
-
-      await nightly.fn();
+      job.initScheduledJobs();
+      // The 2 AM rating refresh is gone; only the 3 AM cleanup is left
+      assert.deepEqual(scheduled.map((s) => s.expr), ['0 3 * * *']);
     } finally {
       global.Date = RealDate;
       global.setTimeout = realSetTimeout;
     }
 
-    assert.equal(googleCalls, 0, 'no stale ratings and no photo refresh means no Google calls');
+    assert.equal(googleCalls, 0);
     assert.ok(
       !statements.some((s) => /ORDER BY (c\.)?ClinicID ASC/.test(s)),
       'refreshAllClinicPhotos must not run'

@@ -31,7 +31,7 @@ Features:
 **File:** `app.js` - GET `/api/clinics/:clinicId`
 
 Features:
-- ✅ Always returns cached data from database (never calls Google API)
+- ✅ Responds from the database; a stale rating is refreshed in the background after the response
 - ✅ Fast, consistent response times for users
 - ✅ No risk of API timeouts affecting user experience
 - ✅ Returns real rating/review data from database cache
@@ -45,15 +45,12 @@ Features:
 - ✅ Detailed response with success/failure counts
 - ✅ Individual clinic update tracking
 
-### 5. Scheduled Rating Refresh Job
-**File:** `jobs/ratingRefresh.js`
+### 5. Rating Refresh on View
+**File:** `utils/ratingRefreshOnView.js`
 
-Features:
-- ✅ Daily execution at 2:00 AM (configurable timezone)
-- ✅ Processes all clinics with PlaceIDs
-- ✅ Rate limiting to avoid API quota issues
-- ✅ Detailed logging and summary statistics
-- ✅ Graceful error handling
+No scheduled job calls Google. Viewing a clinic whose rating is more than 30 days
+old (or missing) queues one Place Details call. Limits and costs:
+[GOOGLE_PLACES_COSTS.md](GOOGLE_PLACES_COSTS.md).
 
 ### 6. Dependencies Installed
 - ✅ `node-cron` - Job scheduling
@@ -86,8 +83,10 @@ Add to your `.env` file:
 # Google Places API Key (REQUIRED)
 GOOGLE_PLACES_API_KEY=your_api_key_here
 
-# Cache duration in hours (OPTIONAL, default: 24)
-RATING_CACHE_HOURS=24
+# Max rating refresh calls per 24h (OPTIONAL, default: 100, 0 disables)
+RATING_REFRESH_ON_VIEW_DAILY_CAP=100
+# Set for local runs: no scheduled jobs and no Google calls while serving
+DISABLE_SCHEDULED_JOBS=true
 
 # Timezone for scheduled jobs (OPTIONAL, default: America/Chicago)
 TZ=America/Chicago
@@ -129,10 +128,7 @@ node app.js
 You should see:
 ```
 Connected to MSSQL
-Initializing rating refresh cron job...
-Schedule: Daily at 2:00 AM (0 2 * * *)
-Rating refresh cron job initialized successfully
-Scheduled jobs initialized
+Scheduled jobs disabled via DISABLE_SCHEDULED_JOBS — no rating/photo refresh or cleanup will run.
 Server running on port 3001
 ```
 
@@ -146,9 +142,9 @@ curl http://localhost:3001/api/clinics/1
 ```
 
 Expected behavior:
-- Always returns cached data from database immediately
-- Fast response time (no API calls during user requests)
-- Data is refreshed daily by the scheduled job at 2 AM
+- Returns cached data from the database immediately
+- The response never waits on Google
+- In production, a rating older than 30 days is refreshed in the background
 - Use the admin endpoint to manually refresh if needed
 
 ### Test 2: Manual Refresh (Single Clinic)
@@ -205,84 +201,23 @@ WHERE PlaceID IS NOT NULL;
 
 1. Request clinic endpoint: `curl http://localhost:3001/api/clinics/1`
 2. Check response time - should be very fast (< 100ms)
-3. Check logs - should see no Google API calls during user requests
-4. All Google API calls happen only during:
-   - Scheduled job (daily at 2 AM)
-   - Manual admin refresh endpoint
+3. With `DISABLE_SCHEDULED_JOBS=true`, viewing a clinic makes no Google calls
+4. In production, rating calls happen only when:
+   - A clinic with a stale or missing rating is viewed
+   - The manual admin refresh endpoint is called
 
 ## 📊 Monitoring
 
-### Check Scheduled Job Logs
+`GET /api/health/photo-status` → `ratingRefreshOnView` shows calls used in the
+last 24h against the cap. Each refresh logs a `[GLO-145]` line.
 
-The cron job runs daily at 2 AM and logs:
-```
-=== Starting scheduled rating refresh ===
-Time: 2025-09-29T06:00:00.000Z
-Found 10 clinic(s) with PlaceIDs to refresh
-Fetching data from Google Places API...
-Updating database...
-✓ Updated clinic 1 (Example Clinic): 4.5 stars, 42 reviews
-✓ Updated clinic 2 (Another Clinic): 4.8 stars, 156 reviews
-...
---- Refresh Summary ---
-Total clinics: 10
-Successfully updated: 8
-Failed: 2
-Skipped: 0
-=== Scheduled rating refresh completed ===
-```
-
-### Monitor API Usage
-
-Check your Google Cloud Console to monitor:
-- Daily API request count
-- Quota usage
-- Costs (if applicable)
-
-**Optimization Tips:**
-- Increase `RATING_CACHE_HOURS` to reduce API calls
-- Schedule refresh during off-peak hours
-- Consider processing only clinics with recent activity
+Check your Google Cloud Console (or `python3 -I scripts/googleSpendReport.py 7`)
+for request counts, quota usage and costs.
 
 ## 🔧 Configuration Options
 
-### Adjust Cache Duration
-
-```env
-RATING_CACHE_HOURS=48  # Refresh every 2 days instead of daily
-```
-
-### Change Scheduled Job Time
-
-Edit `jobs/ratingRefresh.js`:
-```javascript
-// Current: Daily at 2 AM
-const cronSchedule = '0 2 * * *';
-
-// Examples:
-// '0 3 * * *'     - Daily at 3 AM
-// '0 2 * * 0'     - Sundays at 2 AM
-// '0 2 1,15 * *'  - 1st and 15th of month at 2 AM
-// '0 */6 * * *'   - Every 6 hours
-```
-
-### Adjust Rate Limiting
-
-Edit `utils/googlePlaces.js` or endpoint calls:
-```javascript
-// Current settings for batch refresh:
-batchFetchPlaceDetails(placeIds, 10, 500)
-//                                ^^  ^^^
-//                                |    |
-//                                |    Delay (ms) between batches
-//                                Concurrent requests per batch
-
-// To be more aggressive (higher API usage):
-batchFetchPlaceDetails(placeIds, 20, 200)
-
-// To be more conservative (lower API usage):
-batchFetchPlaceDetails(placeIds, 5, 1000)
-```
+- `RATING_REFRESH_ON_VIEW_DAILY_CAP`: calls per 24h (default 100, `0` disables).
+- The 30-day per-clinic cooldown is `COOLDOWN_DAYS` in `utils/ratingRefreshOnView.js`.
 
 ## ⚠️ Important Notes
 
@@ -329,18 +264,16 @@ batchFetchPlaceDetails(placeIds, 5, 1000)
 ### Issue: Ratings not updating
 
 **Check:**
-1. `LastRatingUpdate` timestamp in database
-2. `RATING_CACHE_HOURS` setting
-3. Server logs for errors
-4. Scheduled job is running (`node-cron` initialized)
+1. `LastRatingUpdate` timestamp in database (younger than 30 days is not refreshed)
+2. `ratingRefreshOnView` in `/api/health/photo-status` (disabled, or cap used up)
+3. Server logs for `[GLO-145]` errors
+4. That the clinic was viewed in a browser (bots and `curl` are ignored)
 
 ### Issue: High API costs
 
 **Solutions:**
-1. Increase `RATING_CACHE_HOURS` (e.g., 48 or 72 hours)
-2. Reduce scheduled job frequency
-3. Only request ratings for active/popular clinics
-4. Implement smart refresh (prioritize clinics with recent traffic)
+1. Lower `RATING_REFRESH_ON_VIEW_DAILY_CAP` (`0` stops rating calls)
+2. See [GOOGLE_PLACES_COSTS.md](GOOGLE_PLACES_COSTS.md)
 
 ## 📞 Support
 
@@ -361,9 +294,7 @@ Consider implementing:
 - [ ] Authentication for admin endpoints
 - [ ] Webhooks to notify when ratings change significantly
 - [ ] Analytics dashboard for rating trends
-- [ ] Smart refresh (prioritize recently viewed clinics)
 - [ ] Email alerts for failed refreshes
-- [ ] A/B testing different cache durations
 - [ ] Review sentiment analysis
 
 ---

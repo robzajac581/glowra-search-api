@@ -37,9 +37,9 @@ DETAILS_PRICE, DETAILS_FREE = 0.017, 5000
 ATMOSPHERE_PRICE, ATMOSPHERE_FREE = 0.005, 1000   # billed on rating-refresh Details calls
 PHOTO_PRICE, PHOTO_FREE = 0.007, 1000
 
-# Expected steady state after the 2026-11-12 fixes (rating refresh monthly,
-# photo fetches capped at 500/day). Anything above these is worth flagging.
-EXPECTED_DETAILS_PER_DAY = 60          # ~15 ratings + spikes; Sundays add ~450 photo refresh
+# Expected steady state (ratings refreshed when a clinic is viewed, at most
+# monthly; photo fetches capped at 500/day). Anything above these is worth flagging.
+EXPECTED_DETAILS_PER_DAY = 60          # ~15 ratings + photo refreshes + spikes
 
 
 def token():
