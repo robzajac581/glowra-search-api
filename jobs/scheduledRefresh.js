@@ -3,6 +3,7 @@ const { sql, db } = require('../db');
 const { fetchPlacePhotos } = require('../utils/googlePlaces');
 const { expirePhotoCache } = require('../utils/photoCache');
 const { requireGooglePlacesApiKey } = require('../utils/photoUrl');
+const { tableHasPhotoProvenance, provenanceSql, googleProvenance } = require('../utils/photoProvenance');
 const clinicDeletionService = require('../clinic-management/services/clinicDeletionService');
 
 // Photos are no longer refreshed on a schedule. The weekly refresh of every
@@ -118,6 +119,7 @@ async function refreshClinicPhotos(pool, clinic) {
       ORDER BY DisplayOrder ASC
     `);
   const existingPhotos = existingResult.recordset;
+  const hasProvenance = await tableHasPhotoProvenance(pool, 'ClinicPhotos', { forWrite: true });
 
   if (!photos || photos.length === 0) {
     console.log(`   ⊘ No photos available for ${clinic.ClinicName}`);
@@ -148,7 +150,9 @@ async function refreshClinicPhotos(pool, clinic) {
     const existingPhoto = existingPhotos[i];
 
     if (existingPhoto) {
-      await pool.request()
+      const request = pool.request();
+      const provenance = provenanceSql(request, hasProvenance, googleProvenance(photo.urls.large));
+      await request
         .input('photoId', sql.Int, existingPhoto.PhotoID)
         .input('photoReference', sql.NVarChar(1000), photo.reference)
         // Keyless by construction (parsePhotos). PhotoURL is NOT NULL so it
@@ -170,7 +174,7 @@ async function refreshClinicPhotos(pool, clinic) {
               AttributionText = @attributionText,
               IsPrimary = @isPrimary,
               DisplayOrder = @displayOrder,
-              LastUpdated = GETDATE()
+              LastUpdated = GETDATE()${provenance.assignments}
           WHERE PhotoID = @photoId
         `);
 
@@ -181,7 +185,9 @@ async function refreshClinicPhotos(pool, clinic) {
         await expirePhotoCache(existingPhoto.PhotoID);
       }
     } else {
-      await pool.request()
+      const request = pool.request();
+      const provenance = provenanceSql(request, hasProvenance, googleProvenance(photo.urls.large));
+      await request
         .input('clinicId', sql.Int, clinic.ClinicID)
         .input('photoReference', sql.NVarChar(1000), photo.reference)
         // Keyless by construction (parsePhotos); see the UPDATE above.
@@ -194,10 +200,10 @@ async function refreshClinicPhotos(pool, clinic) {
         .query(`
           INSERT INTO ClinicPhotos (
             ClinicID, PhotoReference, PhotoURL, Width, Height,
-            AttributionText, IsPrimary, DisplayOrder, LastUpdated
+            AttributionText, IsPrimary, DisplayOrder, LastUpdated${provenance.columns}
           ) VALUES (
             @clinicId, @photoReference, @photoURL, @width, @height,
-            @attributionText, @isPrimary, @displayOrder, GETDATE()
+            @attributionText, @isPrimary, @displayOrder, GETDATE()${provenance.values}
           )
         `);
     }
