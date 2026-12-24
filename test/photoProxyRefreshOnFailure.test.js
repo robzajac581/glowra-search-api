@@ -7,6 +7,8 @@
 const { test, describe, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const fs = require('node:fs/promises');
+const path = require('node:path');
 
 process.env.DISABLE_SCHEDULED_JOBS = 'true';
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'photo-proxy-refresh-test-secret';
@@ -17,6 +19,7 @@ const axios = require('axios');
 const { db } = require('../db');
 const { photoBudget } = require('../utils/googlePhotoBudget');
 const refresherModule = require('../utils/photoRefreshOnFailure');
+const { PHOTO_CACHE_DIR, PHOTO_CACHE_DURATION, cacheKeyForPhoto } = require('../utils/photoCache');
 
 express.application.listen = function noopListen() { return { close() {} }; };
 photoBudget.hydrate = async () => 0;
@@ -24,7 +27,7 @@ photoBudget.hydrate = async () => 0;
 // Record refresh requests instead of making them.
 let refreshRequests = [];
 const fakeRefresher = {
-  async request(clinicId) { refreshRequests.push(clinicId); return 'refreshed'; },
+  async request(clinicId, options) { refreshRequests.push({ clinicId, ...options }); return 'refreshed'; },
   async hydrate() { return 0; },
   stats() { return { disabled: true, dailyCap: 0, usedLast24h: 0, remaining: 0, cooldownDays: 7 }; }
 };
@@ -75,6 +78,22 @@ after(async () => {
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
+/** Run `fn` with an expired cached copy of the photo on disk, then remove it. */
+async function withStaleCache(photoId, size, fn) {
+  const base = path.join(PHOTO_CACHE_DIR, cacheKeyForPhoto(photoId, size));
+  const expired = new Date(Date.now() - PHOTO_CACHE_DURATION - 60000);
+  await fs.mkdir(PHOTO_CACHE_DIR, { recursive: true });
+  await fs.writeFile(`${base}.jpg`, 'stale-bytes');
+  await fs.writeFile(`${base}.meta.json`, JSON.stringify({ contentType: 'image/jpeg' }));
+  await fs.utimes(`${base}.jpg`, expired, expired);
+  try {
+    await fn();
+  } finally {
+    await fs.rm(`${base}.jpg`, { force: true });
+    await fs.rm(`${base}.meta.json`, { force: true });
+  }
+}
+
 describe('photo proxy refresh on failure', () => {
   let nextPhotoId = 991000;
   beforeEach(() => {
@@ -93,7 +112,7 @@ describe('photo proxy refresh on failure', () => {
     const res = await fetch(`${baseUrl}/api/photos/proxy/${photoRow.PhotoID}`);
     await settle();
     assert.equal(res.status, 404);
-    assert.deepEqual(refreshRequests, [42]);
+    assert.deepEqual(refreshRequests, [{ clinicId: 42, photoId: photoRow.PhotoID }]);
   });
 
   test('/api/photos/clinic/:clinicId requests a refresh on 404 from Google', async () => {
@@ -101,7 +120,26 @@ describe('photo proxy refresh on failure', () => {
     const res = await fetch(`${baseUrl}/api/photos/clinic/${clinicRow.ClinicID}`);
     await settle();
     assert.equal(res.status, 404);
-    assert.deepEqual(refreshRequests, [clinicRow.ClinicID]);
+    assert.deepEqual(refreshRequests, [{ clinicId: clinicRow.ClinicID, photoId: clinicRow.PrimaryPhotoID }]);
+  });
+
+  test('/api/photos/proxy/:photoId omits photoId when it serves a stale cached copy', async () => {
+    googleStatus = 400;
+    await withStaleCache(photoRow.PhotoID, 'medium', async () => {
+      const res = await fetch(`${baseUrl}/api/photos/proxy/${photoRow.PhotoID}`);
+      await settle();
+      assert.equal(res.headers.get('x-cache'), 'STALE');
+      assert.deepEqual(refreshRequests, [{ clinicId: 42, photoId: undefined }]);
+    });
+  });
+
+  test('/api/photos/clinic/:clinicId omits photoId when a stale cached copy exists', async () => {
+    googleStatus = 400;
+    await withStaleCache(clinicRow.PrimaryPhotoID, 'large', async () => {
+      await fetch(`${baseUrl}/api/photos/clinic/${clinicRow.ClinicID}`);
+      await settle();
+      assert.deepEqual(refreshRequests, [{ clinicId: clinicRow.ClinicID, photoId: undefined }]);
+    });
   });
 
   test('no refresh for a key problem (403) or rate limit (429)', async () => {
