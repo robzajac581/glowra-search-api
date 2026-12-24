@@ -4,8 +4,17 @@ const {
   tableHasPhotoProvenance,
   provenanceSql,
   ownerProvenance,
+  siteProvenance,
   googleProvenance
 } = require('../../utils/photoProvenance');
+const {
+  siteImageReference,
+  isSiteDraftPhoto,
+  ownPhotoSql,
+  siteHost,
+  sitePhotosReady
+} = require('../../utils/sitePhoto');
+const { assertNotBlocked, SitePhotoError } = require('./sitePhotoService');
 const draftService = require('./draftService');
 const duplicateDetectionService = require('./duplicateDetectionService');
 const { normalizeCategory } = require('../../utils/categoryNormalizer');
@@ -240,15 +249,18 @@ class ClinicCreationService {
    */
   async handlePhotos(clinicId, draft, photoSource, transaction) {
     // Note: draft.photos is now normalized to camelCase
-    const userPhotos = draft.photos ? draft.photos.filter(p => p.source !== 'google') : [];
+    const sitePhoto = draft.photos ? draft.photos.find(isSiteDraftPhoto) : null;
+    const userPhotos = draft.photos ? draft.photos.filter(p => p.source !== 'google' && p !== sitePhoto) : [];
     const googlePhotosFromDraft = draft.photos ? draft.photos.filter(p => p.source === 'google') : [];
     let displayOrder = 0;
 
     const hasProvenance = await tableHasPhotoProvenance(transaction, 'ClinicPhotos', { forWrite: true });
+    const checkBlocks = await sitePhotosReady(transaction);
 
     // Add user photos first if using 'user' or 'both'
     if ((photoSource === 'user' || photoSource === 'both') && userPhotos.length > 0) {
       for (const photo of userPhotos) {
+        if (checkBlocks && photo.photoUrl) await assertNotBlocked(transaction, { sourceUrl: photo.photoUrl });
         const request = new sql.Request(transaction);
         request.input('clinicId', sql.Int, clinicId);
         // User photos don't have Google photo references, use placeholder
@@ -269,12 +281,19 @@ class ClinicCreationService {
       }
     }
 
+    // The clinic's website photo is published whatever photoSource says: it is
+    // on the draft only because an admin put it there. (GLO-158)
+    if (sitePhoto) {
+      await this.publishSitePhoto(clinicId, sitePhoto, displayOrder, hasProvenance, transaction);
+      displayOrder++;
+    }
+
     // Add Google photos if using 'google' or 'both'
     if (photoSource === 'google' || photoSource === 'both') {
       // First try to use Google photos from draft
       if (googlePhotosFromDraft.length > 0) {
         // Limit Google photos based on source
-        const maxGooglePhotos = photoSource === 'both' ? Math.max(0, 5 - userPhotos.length) : 10;
+        const maxGooglePhotos = photoSource === 'both' ? Math.max(0, 5 - displayOrder) : 10;
         const photosToAdd = googlePhotosFromDraft.slice(0, maxGooglePhotos);
 
         for (const photo of photosToAdd) {
@@ -304,7 +323,7 @@ class ClinicCreationService {
           const googlePhotos = await fetchPlacePhotos(draft.placeId);
           
           // Limit Google photos based on source
-          const maxGooglePhotos = photoSource === 'both' ? Math.max(0, 5 - userPhotos.length) : 10;
+          const maxGooglePhotos = photoSource === 'both' ? Math.max(0, 5 - displayOrder) : 10;
           const photosToAdd = googlePhotos.slice(0, maxGooglePhotos);
 
           for (const photo of photosToAdd) {
@@ -345,7 +364,8 @@ class ClinicCreationService {
           ORDER BY ${primaryPhotoOrderSql(hasProvenance)}
         `);
 
-      if (primaryPhotoResult.recordset.length > 0) {
+      // A website photo has no PhotoURL: it is served by PhotoID only.
+      if (primaryPhotoResult.recordset[0]?.PhotoURL) {
         await transaction.request()
           .input('clinicId', sql.Int, clinicId)
           .input('photoURL', sql.NVarChar(2000), primaryPhotoResult.recordset[0].PhotoURL)
@@ -354,6 +374,74 @@ class ClinicCreationService {
           `);
       }
     }
+  }
+
+  /** Write the ClinicPhotos row for a draft's website photo. The image is already stored. */
+  async publishSitePhoto(clinicId, photo, displayOrder, hasProvenance, transaction) {
+    if (!hasProvenance) {
+      throw new SitePhotoError(503, 'site_photos_not_set_up', 'Website photos need migrations/addPhotoProvenance.sql');
+    }
+    await assertNotBlocked(transaction, {
+      imageHash: photo.imageHash, sourceUrl: photo.sourceURL, pageUrl: photo.sourcePageURL
+    });
+
+    const request = new sql.Request(transaction);
+    request.input('clinicId', sql.Int, clinicId);
+    request.input('photoReference', sql.NVarChar(1000), siteImageReference(photo.imageHash));
+    request.input('width', sql.Int, photo.width || null);
+    request.input('height', sql.Int, photo.height || null);
+    request.input('attributionText', sql.NVarChar(500), `Photo from ${siteHost(photo.sourcePageURL)}`);
+    request.input('attributionURL', sql.NVarChar(1000), photo.sourcePageURL);
+    request.input('isPrimary', sql.Bit, displayOrder === 0 ? 1 : 0);
+    request.input('displayOrder', sql.Int, displayOrder);
+    const provenance = provenanceSql(request, hasProvenance, siteProvenance(photo));
+
+    await request.query(`
+      INSERT INTO ClinicPhotos (ClinicID, PhotoReference, PhotoURL, Width, Height, AttributionText, AttributionURL, IsPrimary, DisplayOrder, LastUpdated${provenance.columns})
+      VALUES (@clinicId, @photoReference, '', @width, @height, @attributionText, @attributionURL, @isPrimary, @displayOrder, GETDATE()${provenance.values})
+    `);
+  }
+
+  /**
+   * Replace an existing clinic's photos with the ones an approved draft brings.
+   *
+   * Kinds the draft doesn't replace are left alone in two cases (GLO-158):
+   *  - The clinic's website photo goes only when the draft brings a new one.
+   *    Otherwise any edit approved with photoSource 'google' would remove it.
+   *  - Google photos stay when the draft brings no Google photos and nothing
+   *    but its website photo, or when Google photos are asked for: we already
+   *    have them, and fetching them again is billed.
+   */
+  async replacePhotos(clinicId, draft, photoSource, transaction) {
+    const photos = draft.photos || [];
+    const hasSitePhoto = photos.some(isSiteDraftPhoto);
+    const usesUserPhotos = photoSource !== 'google' && photos.some(p => p.source !== 'google' && !isSiteDraftPhoto(p));
+    const usesGooglePhotos = photoSource === 'google' || photoSource === 'both';
+    if (!hasSitePhoto && !usesUserPhotos && !usesGooglePhotos) return;
+
+    let keepGoogle = !usesUserPhotos && !usesGooglePhotos;
+    if (usesGooglePhotos && !photos.some(p => p.source === 'google')) {
+      const existing = await transaction.request()
+        .input('clinicId', sql.Int, clinicId)
+        .query(`SELECT TOP 1 PhotoID FROM ClinicPhotos WHERE ClinicID = @clinicId AND NOT ${ownPhotoSql()}`);
+      keepGoogle = existing.recordset.length > 0;
+    }
+    const replacesUploads = usesUserPhotos || (usesGooglePhotos && !keepGoogle);
+
+    const replaced = [
+      hasSitePhoto && "PhotoReference LIKE 'site-image-%'",
+      replacesUploads && "PhotoReference LIKE 'user-upload%'",
+      !keepGoogle && `NOT ${ownPhotoSql()}`
+    ].filter(Boolean);
+    if (replaced.length > 0) {
+      await transaction.request()
+        .input('clinicId', sql.Int, clinicId)
+        .query(`DELETE FROM ClinicPhotos WHERE ClinicID = @clinicId AND (${replaced.join(' OR ')})`);
+    }
+
+    // 'none' adds the website photo only.
+    const adds = keepGoogle ? (usesUserPhotos ? 'user' : 'none') : photoSource;
+    await this.handlePhotos(clinicId, draft, adds, transaction);
   }
 
   /**
@@ -451,26 +539,7 @@ class ClinicCreationService {
       `);
     }
 
-    // Handle photos based on photoSource option
-    // Delete existing photos first if we're replacing them
-    if (photoSource === 'google' || photoSource === 'both') {
-      await transaction.request()
-        .input('clinicId', sql.Int, clinicId)
-        .query('DELETE FROM ClinicPhotos WHERE ClinicID = @clinicId');
-      
-      // Use the same handlePhotos method to add photos
-      await this.handlePhotos(clinicId, draft, photoSource, transaction);
-    } else if (photoSource === 'user' && draft.photos && draft.photos.length > 0) {
-      // Only update if there are user photos in the draft
-      const userPhotos = draft.photos.filter(p => p.source !== 'google');
-      if (userPhotos.length > 0) {
-        await transaction.request()
-          .input('clinicId', sql.Int, clinicId)
-          .query('DELETE FROM ClinicPhotos WHERE ClinicID = @clinicId');
-        
-        await this.handlePhotos(clinicId, draft, photoSource, transaction);
-      }
-    }
+    await this.replacePhotos(clinicId, draft, photoSource, transaction);
 
     // Add new providers if they don't exist (using camelCase from normalized draft)
     if (draft.providers && draft.providers.length > 0) {
@@ -795,7 +864,8 @@ class ClinicCreationService {
 
     const request = new sql.Request(transaction);
     request.input('clinicID', sql.Int, clinicId);
-    request.input('placeID', sql.NVarChar, draft.placeId);
+    // The column is NOT NULL, and a clinic can have no PlaceID (GLO-158).
+    request.input('placeID', sql.NVarChar, draft.placeId || '');
     request.input('businessName', sql.NVarChar, draft.clinicName);
     request.input('fullAddress', sql.NVarChar, fullAddress || draft.address);
     request.input('street', sql.NVarChar, addr.street || null);

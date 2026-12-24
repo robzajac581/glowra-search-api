@@ -10,6 +10,7 @@ const {
 const {
   draftProceduresTableHasIsPromotionalColumn
 } = require('../../utils/procedureIsPromotionalColumn');
+const { sitePhotosReady } = require('../../utils/sitePhoto');
 
 /**
  * Shared WHERE fragments for ClinicDrafts list + count (same filters, same order of params).
@@ -239,6 +240,9 @@ class DraftService {
       `);
 
     // Get photos (including PhotoData and Source for proper persistence)
+    // A website photo (GLO-158) keeps its image in ClinicPhotoImages; it is
+    // returned as photoData so a reviewer sees it like any uploaded photo.
+    const hasSitePhotos = await sitePhotosReady(pool);
     const photosResult = await pool.request()
       .input('draftID', sql.Int, draftId)
       .query(`
@@ -254,18 +258,24 @@ class DraftService {
           DisplayOrder,
           Caption,
           Source,
-          CreatedAt
-        FROM DraftPhotos
+          ${hasSitePhotos ? `SourceURL, SourcePageURL, FetchedAt, SourceETag, SourceLastModified,
+          Width, Height, dp.ImageHash, img.ImageData, img.ContentType,` : ''}
+          dp.CreatedAt
+        FROM DraftPhotos dp
+        ${hasSitePhotos ? 'LEFT JOIN ClinicPhotoImages img ON img.ImageHash = dp.ImageHash' : ''}
         WHERE DraftID = @draftID
-        ORDER BY DisplayOrder, CreatedAt
+        ORDER BY DisplayOrder, dp.CreatedAt
       `);
+    const photoRows = photosResult.recordset.map(({ ImageData, ContentType, ...photo }) => (
+      ImageData ? { ...photo, PhotoData: `data:${ContentType};base64,${ImageData.toString('base64')}` } : photo
+    ));
 
     // Normalize the response to camelCase for frontend consistency
     const normalizedDraft = normalizeDraft({
       ...draft,
       providers: normalizeProviders(providersResult.recordset),
       procedures: normalizeProcedures(proceduresResult.recordset),
-      photos: normalizePhotos(photosResult.recordset)
+      photos: normalizePhotos(photoRows)
     });
 
     return normalizedDraft;
@@ -533,14 +543,20 @@ class DraftService {
 
       // Update photos if provided
       if (updateData.photos !== undefined) {
+        // The website photo (GLO-158) is written only by sitePhotoService. An
+        // edit can keep it, by sending it back, or drop it, by leaving it out.
+        const keepsSitePhoto = updateData.photos.some((photo) => photo.source === 'site_og')
+          && await sitePhotosReady(pool);
+        const photos = updateData.photos.filter((photo) => photo.source !== 'site_og');
+
         // Delete existing photos
         await transaction.request()
           .input('draftID', sql.Int, draftId)
-          .query('DELETE FROM DraftPhotos WHERE DraftID = @draftID');
+          .query(`DELETE FROM DraftPhotos WHERE DraftID = @draftID${keepsSitePhoto ? ' AND ImageHash IS NULL' : ''}`);
 
         // Insert new photos
-        for (let i = 0; i < updateData.photos.length; i++) {
-          const photo = updateData.photos[i];
+        for (let i = 0; i < photos.length; i++) {
+          const photo = photos[i];
           const photoRequest = new sql.Request(transaction);
           photoRequest.input('draftID', sql.Int, draftId);
           photoRequest.input('photoType', sql.NVarChar, photo.photoType || 'clinic');

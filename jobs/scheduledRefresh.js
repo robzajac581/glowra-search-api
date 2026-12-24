@@ -5,6 +5,7 @@ const { expirePhotoCache } = require('../utils/photoCache');
 const { requireGooglePlacesApiKey } = require('../utils/photoUrl');
 const { unhidePhoto } = require('../utils/hiddenPhotos');
 const { tableHasPhotoProvenance, provenanceSql, googleProvenance } = require('../utils/photoProvenance');
+const { ownPhotoSql } = require('../utils/sitePhoto');
 const clinicDeletionService = require('../clinic-management/services/clinicDeletionService');
 
 // Photos are no longer refreshed on a schedule. The weekly refresh of every
@@ -89,17 +90,11 @@ async function deletePhotoRows(pool, rows) {
   }
 }
 
-// A clinic "has its own photos" when it has any ClinicPhotos row that did not
-// come from Google. Today that is a user upload; website photos (GLO-80/83)
-// should be added here once they have a marker. Such clinics are never
-// refreshed from Google. (GLO-144)
-const OWN_PHOTO_SQL = `PhotoReference LIKE 'user-upload%'`;
-
 /**
  * Refresh one clinic's Google photo references from Google Places.
  * One billable Place Details call. Throws on a Google error before touching
  * any row, so a failed call can never wipe stored photos (GLO-73/GLO-74).
- * Preserves user-uploaded photos and updates Google rows in place so PhotoIDs
+ * Preserves the clinic's own photos and updates Google rows in place so PhotoIDs
  * stay stable across refreshes.
  *
  * A call for a clinic already being refreshed joins that run, so a manual and a
@@ -131,7 +126,7 @@ async function replaceGooglePhotos(pool, clinic) {
     .query(`
       SELECT PhotoID, PhotoReference
       FROM ClinicPhotos
-      WHERE ClinicID = @clinicId AND PhotoReference NOT LIKE 'user-upload%'
+      WHERE ClinicID = @clinicId AND NOT ${ownPhotoSql()}
       ORDER BY DisplayOrder ASC
     `);
   const existingPhotos = existingResult.recordset;
@@ -139,7 +134,7 @@ async function replaceGooglePhotos(pool, clinic) {
 
   if (!photos || photos.length === 0) {
     console.log(`   ⊘ No photos available for ${clinic.ClinicName}`);
-    // Still remove Google photos even if no new ones (preserves user uploads)
+    // Still remove Google photos even if no new ones (preserves the clinic's own)
     await deletePhotoRows(pool, existingPhotos);
     return { photos: 0 };
   }
@@ -147,7 +142,7 @@ async function replaceGooglePhotos(pool, clinic) {
   // Get current max display order for user photos (to append Google photos after them)
   const maxOrderResult = await pool.request()
     .input('clinicId', sql.Int, clinic.ClinicID)
-    .query(`SELECT ISNULL(MAX(DisplayOrder), -1) as MaxOrder FROM ClinicPhotos WHERE ClinicID = @clinicId AND PhotoReference LIKE 'user-upload%'`);
+    .query(`SELECT ISNULL(MAX(DisplayOrder), -1) as MaxOrder FROM ClinicPhotos WHERE ClinicID = @clinicId AND ${ownPhotoSql()}`);
   const startDisplayOrder = (maxOrderResult.recordset[0]?.MaxOrder ?? -1) + 1;
 
   // Store Google photos (limit to 20 per clinic)
@@ -268,7 +263,7 @@ async function refreshAllClinicPhotos() {
       WHERE c.PlaceID IS NOT NULL
         AND NOT EXISTS (
           SELECT 1 FROM ClinicPhotos own
-          WHERE own.ClinicID = c.ClinicID AND own.${OWN_PHOTO_SQL}
+          WHERE own.ClinicID = c.ClinicID AND ${ownPhotoSql('own')}
         )
       ORDER BY c.ClinicID ASC;
     `);
@@ -365,7 +360,6 @@ module.exports = {
   initScheduledJobs,
   refreshAllClinicPhotos,
   refreshClinicPhotos,
-  OWN_PHOTO_SQL,
   checkAndRunOverdueJobs,
   initDeletedClinicsCleanupJob
 };

@@ -71,6 +71,16 @@ function ownerProvenance(url) {
   return { source: 'owner', licenceBasis: 'explicit_grant', sourceUrl: toSourceUrl(url) };
 }
 
+/**
+ * Provenance of a photo from the clinic's own website (GLO-158). The URL is
+ * kept exactly as fetched, because takedowns are matched against it.
+ */
+function siteProvenance({ sourceURL, fetchedAt, sourceETag, sourceLastModified }) {
+  return {
+    source: 'site_og', licenceBasis: 'implied_og', sourceUrl: sourceURL, fetchedAt, sourceETag, sourceLastModified
+  };
+}
+
 /** Provenance of a Google Places photo. */
 function googleProvenance(url) {
   return { source: 'google', licenceBasis: 'google_live', sourceUrl: toSourceUrl(url) };
@@ -139,6 +149,7 @@ module.exports = {
   tableHasPhotoProvenance,
   toSourceUrl,
   ownerProvenance,
+  siteProvenance,
   googleProvenance,
   provenanceSql,
   provenanceOfRow,

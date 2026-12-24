@@ -259,6 +259,7 @@ GET /api/clinics/1/photos?limit=5
 | `width` | number | Original photo width in pixels |
 | `height` | number | Original photo height in pixels |
 | `attribution` | string | Photographer/source (required by Google TOS) |
+| `attributionUrl` | string or null | Set on photos from the clinic's own website (GLO-158). Show `attribution` ("Photo from spa.com") as a link to it, with no "Photo by" in front |
 | `isPrimary` | boolean | `true` for the featured photo |
 | `displayOrder` | number | Order for displaying (0 = first) |
 | `lastUpdated` | string | ISO timestamp of last refresh |

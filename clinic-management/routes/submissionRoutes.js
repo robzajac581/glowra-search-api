@@ -15,7 +15,15 @@ const {
   ALLOWED_MIME_TYPES
 } = require('../utils/schemaValidator');
 
+const { verifyToken, ADMIN_ROLES } = require('../middleware/adminAuth');
+
 const router = express.Router();
+
+/** No token is needed here, but a valid admin one is recognised. */
+function isAdminRequest(req) {
+  const [scheme, token] = (req.headers.authorization || '').split(' ');
+  return scheme === 'Bearer' && Boolean(token) && ADMIN_ROLES.includes(verifyToken(token)?.role);
+}
 
 /**
  * @swagger
@@ -165,7 +173,7 @@ const router = express.Router();
  */
 router.post('/', async (req, res) => {
   try {
-    const result = await submissionService.processSubmission(req.body);
+    const result = await submissionService.processSubmission(req.body, { isAdmin: isAdminRequest(req) });
     
     if (!result.success) {
       return res.status(400).json(result);

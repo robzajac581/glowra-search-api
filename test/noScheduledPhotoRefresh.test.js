@@ -113,6 +113,6 @@ describe('manual full refresh skips clinics with their own photos', () => {
     }
     const listQuery = statements.find((s) => s.includes('FROM Clinics c'));
     assert.ok(listQuery, 'should list clinics');
-    assert.match(listQuery, /NOT EXISTS \( SELECT 1 FROM ClinicPhotos own WHERE own\.ClinicID = c\.ClinicID AND own\.PhotoReference LIKE 'user-upload%' \)/);
+    assert.match(listQuery, /NOT EXISTS \( SELECT 1 FROM ClinicPhotos own WHERE own\.ClinicID = c\.ClinicID AND \(own\.PhotoReference LIKE 'user-upload%' OR own\.PhotoReference LIKE 'site-image-%'\) \)/);
   });
 });

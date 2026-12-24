@@ -1,0 +1,474 @@
+/**
+ * GLO-158: publish a clinic with its own website photo, serve it ourselves,
+ * and take it down for good. Runs the real routes against an in-memory stand-in
+ * for the database. No database, no Google, no network.
+ */
+process.env.DISABLE_SCHEDULED_JOBS = 'true';
+process.env.GOOGLE_PLACES_API_KEY = 'test-fake-key-not-real';
+process.env.JWT_SECRET = 'site-photo-test-secret-' + 'x'.repeat(32);
+
+const { test, before, after, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const express = require('express');
+const axios = require('axios');
+const jwt = require('jsonwebtoken');
+
+const { db, sql } = require('../db');
+const { photoBudget } = require('../utils/googlePhotoBudget');
+const { COLUMNS, _resetPhotoProvenanceCache } = require('../utils/photoProvenance');
+const sitePhoto = require('../utils/sitePhoto');
+const { resolvePrimaryPhotoUrl, isGooglePhotoReference } = require('../utils/photoUrl');
+
+express.application.listen = function noopListen() { return { close() {} }; };
+photoBudget.hydrate = async () => 0;
+
+const PAGE = 'https://www.spa.example/';
+const IMAGE_URL = 'https://cdn.example/hero.jpg?w=800';
+const jpeg = (text) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from(text.padEnd(40, '.'))]);
+const dataUrl = (body, type = 'jpeg') => `data:image/${type};base64,${body.toString('base64')}`;
+
+let store;
+let statements;
+let outsideCalls;
+
+/** Answers the statements these flows send, on plain arrays. */
+function run(text, p) {
+  const q = text.replace(/\s+/g, ' ').trim();
+  statements.push({ q, p });
+  const rows = (recordset) => ({ recordset, rowsAffected: [recordset.length] });
+
+  if (q.includes('SitePhotosReady')) return rows([{ SitePhotosReady: store.migrated ? 1 : 0 }]);
+  if (q.includes('provenanceTable')) return rows(COLUMNS.map((COLUMN_NAME) => ({ COLUMN_NAME })));
+  if (q.includes('INFORMATION_SCHEMA')) return rows([]);
+
+  // Drafts
+  if (q.startsWith('SELECT Status FROM ClinicDrafts')) return rows(store.drafts.filter((d) => d.DraftID === p.draftId));
+  if (q.startsWith('INSERT INTO ClinicDrafts')) {
+    const DraftID = store.drafts.length + 1;
+    store.drafts.push({ DraftID, Status: 'pending_review', ClinicName: p.clinicName, Category: 'Medical', PlaceID: p.placeID, DuplicateClinicID: p.duplicateClinicID });
+    return rows([{ DraftID }]);
+  }
+  if (/^SELECT DraftID, RequestID.* WHERE DraftID = @draftID/.test(q)) return rows(store.drafts.filter((d) => d.DraftID === p.draftID));
+  if (q.startsWith('UPDATE ClinicDrafts') && p.status) {
+    store.drafts.find((d) => d.DraftID === p.draftID).Status = p.status;
+    return rows([]);
+  }
+  if (q.includes('FROM DraftPhotos dp')) {
+    return rows(store.draftPhotos.filter((d) => d.DraftID === p.draftID).map((d) => {
+      const image = q.includes('ClinicPhotoImages') && store.images.get(d.ImageHash);
+      return { ...d, ...(image ? { ImageData: image.ImageData, ContentType: image.ContentType } : {}) };
+    }));
+  }
+  if (q.startsWith('INSERT INTO DraftPhotos')) {
+    const site = q.includes("'site_og'");
+    store.draftPhotos.push(site
+      ? {
+        DraftPhotoID: store.nextId++, DraftID: p.draftId, PhotoType: 'clinic', Source: 'site_og', SourceURL: p.sourceUrl,
+        SourcePageURL: p.pageUrl, FetchedAt: p.fetchedAt, SourceETag: p.sourceETag, SourceLastModified: p.sourceLastModified,
+        Width: p.width, Height: p.height, ImageHash: p.imageHash
+      }
+      : { DraftPhotoID: store.nextId++, DraftID: p.draftID, PhotoType: p.photoType, PhotoURL: p.photoURL, Source: p.source });
+    return rows([]);
+  }
+  if (q.startsWith('DELETE FROM DraftPhotos WHERE DraftID')) {
+    const draftId = p.draftId ?? p.draftID;
+    store.draftPhotos = store.draftPhotos.filter((d) => d.DraftID !== draftId
+      || (q.includes('ImageHash IS NOT NULL') && !d.ImageHash) || (q.includes('ImageHash IS NULL') && d.ImageHash));
+    return rows([]);
+  }
+
+  // Images and blocks
+  if (q.startsWith('INSERT INTO ClinicPhotoImages')) {
+    if (!store.images.has(p.imageHash)) store.images.set(p.imageHash, { ImageData: p.imageData, ContentType: p.contentType });
+    return rows([]);
+  }
+  if (q.startsWith('SELECT ImageData')) return rows([store.images.get(p.imageHash)].filter(Boolean));
+  if (q.startsWith('DELETE FROM ClinicPhotoImages')) { store.images.delete(p.imageHash); return rows([]); }
+  if (q.startsWith('INSERT INTO ClinicPhotoBlocks')) { store.blocks.push({ BlockID: store.nextId++, ...p }); return rows([]); }
+  if (q.includes('FROM ClinicPhotoBlocks')) {
+    return rows(store.blocks.filter((b) => ['imageHash', 'urlKey', 'siteHost'].some((k) => b[k] && b[k] === p[k])));
+  }
+
+  // Takedown sweep
+  const sweep = q.match(/AS RowID.* FROM (\w+) WHERE/);
+  if (sweep) {
+    if (sweep[1] === 'DraftPhotos') {
+      return rows(store.draftPhotos.filter((d) => d.ImageHash).map((d) => ({ ...d, RowID: d.DraftPhotoID, PageURL: d.SourcePageURL })));
+    }
+    const from = sweep[1] === 'ClinicPhotos' ? store.photos : store.deletedPhotos;
+    return rows(from.filter((r) => sitePhoto.siteImageHash(r.PhotoReference)).map((r) => ({ ...r, RowID: r.PhotoID, PageURL: r.AttributionURL })));
+  }
+  const removal = q.match(/^DELETE FROM (\w+) WHERE \w+ = @rowId/);
+  if (removal) {
+    if (removal[1] === 'DraftPhotos') store.draftPhotos = store.draftPhotos.filter((d) => d.DraftPhotoID !== p.rowId);
+    if (removal[1] === 'ClinicPhotos') store.photos = store.photos.filter((r) => r.PhotoID !== p.rowId);
+    if (removal[1] === 'DeletedClinicPhotos') store.deletedPhotos = store.deletedPhotos.filter((r) => r.PhotoID !== p.rowId);
+    return rows([]);
+  }
+
+  // Live clinic photos
+  const kind = (r) => (/^user-upload/.test(r.PhotoReference) ? 'user' : /^site-image-/.test(r.PhotoReference) ? 'site' : 'google');
+  if (q.startsWith('INSERT INTO ClinicPhotos')) {
+    store.photos.push({
+      PhotoID: store.nextId++, ClinicID: p.clinicId, PhotoReference: p.photoReference, PhotoURL: p.photoURL ?? '',
+      Width: p.width, Height: p.height, AttributionText: p.attributionText, AttributionURL: p.attributionURL,
+      Source: p.source, LicenceBasis: p.licenceBasis, SourceURL: p.sourceUrl, FetchedAt: p.fetchedAt,
+      SourceETag: p.sourceETag, SourceLastModified: p.sourceLastModified
+    });
+    return rows([]);
+  }
+  if (q.startsWith('DELETE FROM ClinicPhotos WHERE ClinicID')) {
+    const drops = new Set([
+      q.includes("(PhotoReference LIKE 'site-image-%'") && 'site',
+      /[( ]PhotoReference LIKE 'user-upload%'( OR NOT|\))/.test(q.replace(/NOT \([^)]*\)/, 'NOT')) && 'user',
+      q.includes('NOT (PhotoReference') && 'google'
+    ]);
+    store.photos = store.photos.filter((r) => r.ClinicID !== p.clinicId || !drops.has(kind(r)));
+    return rows([]);
+  }
+  if (q.startsWith('SELECT TOP 1 PhotoID FROM ClinicPhotos')) return rows(store.photos.filter((r) => r.ClinicID === p.clinicId && kind(r) === 'google'));
+  if (q.includes('WHERE PhotoID = @photoId')) return rows(store.photos.filter((r) => r.PhotoID === p.photoId));
+  if (q.includes('PrimaryPhotoReference')) {
+    return rows(store.photos.slice(0, 1).map((r) => ({ ClinicID: r.ClinicID, PrimaryPhotoID: r.PhotoID, PrimaryPhotoReference: r.PhotoReference, PrimaryPhotoURL: r.PhotoURL })));
+  }
+  if (/FROM ClinicPhotos WHERE ClinicID = @clinicId/.test(q)) return rows(store.photos.filter((r) => r.ClinicID === Number(p.clinicId)));
+
+  if (q.startsWith('INSERT INTO GooglePlacesData')) { store.places.push(p); return rows([]); }
+  if (q.includes('AS NextID')) return rows([{ NextID: 77 }]);
+  return rows([]);
+}
+
+function makeRequest() {
+  const inputs = {};
+  return {
+    input(name, _type, value) { inputs[name] = value; return this; },
+    async query(text) { return run(text, inputs); }
+  };
+}
+
+const real = { Request: sql.Request, Transaction: sql.Transaction, getConnection: db.getConnection, get: axios.get, post: axios.post };
+let server;
+let base;
+const adminToken = jwt.sign({ adminUserId: 1, email: 'admin@example.com', role: 'admin' }, process.env.JWT_SECRET);
+
+before(async () => {
+  sql.Request = function FakeRequest() { return makeRequest(); };
+  sql.Transaction = function FakeTransaction() {
+    return { begin: async () => {}, commit: async () => {}, rollback: async () => {}, request: makeRequest };
+  };
+  db.getConnection = async () => ({ request: makeRequest });
+  axios.get = axios.post = async (url) => {
+    outsideCalls.push(url);
+    if (store.remote) return store.remote;
+    throw new Error('no network in tests');
+  };
+  const app = require('../app');
+  server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  Object.assign(sql, { Request: real.Request, Transaction: real.Transaction });
+  Object.assign(axios, { get: real.get, post: real.post });
+  db.getConnection = real.getConnection;
+  await new Promise((resolve) => server.close(resolve));
+});
+
+beforeEach(() => {
+  store = {
+    migrated: true, nextId: Math.floor(Math.random() * 1e6) + 5e6,
+    drafts: [], draftPhotos: [], images: new Map(), blocks: [], photos: [], deletedPhotos: [], places: []
+  };
+  statements = [];
+  outsideCalls = [];
+  sitePhoto._resetSitePhotosReady();
+  _resetPhotoProvenanceCache();
+});
+
+async function call(method, url, body, token = adminToken) {
+  const res = await fetch(base + url, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: body && JSON.stringify(body)
+  });
+  return { status: res.status, headers: res.headers, json: await res.json() };
+}
+
+const ADMIN = '/api/clinic-management/admin';
+const photoBody = (over = {}) => ({
+  photoData: dataUrl(jpeg('hero')), sourceUrl: IMAGE_URL, pageUrl: PAGE, fetchedAt: '2026-12-20T10:00:00.000Z',
+  etag: '"abc"', lastModified: 'Sat, 19 Dec 2026 10:00:00 GMT', width: 800, height: 533, ...over
+});
+const submission = (photos, over = {}) => ({
+  flow: 'new_clinic',
+  clinic: { clinicName: 'Test Spa', address: '1 Main St', city: 'Miami', state: 'Florida', category: 'Medical', website: PAGE },
+  photos,
+  ...over
+});
+
+function addDraft(over = {}) {
+  const DraftID = store.drafts.length + 1;
+  store.drafts.push({ DraftID, Status: 'pending_review', ClinicName: 'Test Spa', City: 'Miami', State: 'FL', Category: 'Medical', PlaceID: null, ...over });
+  return DraftID;
+}
+const attach = (draftId, over) => call('PUT', `${ADMIN}/drafts/${draftId}/site-photo`, photoBody(over));
+const approve = (draftId, body = {}) => call('POST', `${ADMIN}/drafts/${draftId}/approve`, body);
+
+async function publish(over) {
+  const draftId = addDraft();
+  assert.equal((await attach(draftId, over)).status, 200);
+  assert.equal((await approve(draftId)).status, 200);
+  return store.photos.at(-1);
+}
+
+test('a draft with a website photo and no PlaceID is published with no outside calls', async () => {
+  // The admin page sends photoSource 'google' for this draft today; it must not matter.
+  for (const photoSource of ['user', 'google', 'both']) {
+    const draftId = addDraft();
+    assert.equal((await attach(draftId)).status, 200);
+    assert.equal((await approve(draftId, { photoSource, ratingSource: 'google' })).status, 200, photoSource);
+
+    const [row, ...rest] = store.photos;
+    assert.equal(rest.length, 0);
+    assert.equal(row.Source, 'site_og');
+    assert.equal(row.LicenceBasis, 'implied_og');
+    assert.equal(row.SourceURL, IMAGE_URL);
+    assert.equal(row.FetchedAt.toISOString(), '2026-12-20T10:00:00.000Z');
+    assert.equal(row.SourceETag, '"abc"');
+    assert.equal(row.SourceLastModified, 'Sat, 19 Dec 2026 10:00:00 GMT');
+    assert.equal(row.PhotoURL, '', 'nothing to hot-link');
+    assert.equal(store.places.at(-1).placeID, '', 'GooglePlacesData.PlaceID is NOT NULL');
+    store.photos = [];
+  }
+  assert.deepEqual(outsideCalls, []);
+});
+
+test('the photo is served from our database, with a credit', async () => {
+  const row = await publish();
+
+  for (const url of [`/api/photos/proxy/${row.PhotoID}?size=thumbnail`, `/api/photos/clinic/${row.ClinicID}`]) {
+    const res = await fetch(base + url);
+    assert.equal(res.status, 200, url);
+    assert.equal(res.headers.get('content-type'), 'image/jpeg');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), jpeg('hero'));
+    // Not fetch(): it adds Cache-Control: no-cache, which rules out a 304.
+    const again = await new Promise((resolve, reject) => {
+      http.get(base + url, { headers: { 'If-None-Match': res.headers.get('etag') } }, (r) => resolve(r.resume())).on('error', reject);
+    });
+    assert.equal(again.statusCode, 304);
+  }
+
+  const { json } = await call('GET', `/api/clinics/${row.ClinicID}/photos`, undefined, null);
+  assert.equal(json.photos[0].attribution, 'Photo from spa.example');
+  assert.equal(json.photos[0].attributionUrl, PAGE);
+  assert.match(json.photos[0].url, /\/api\/photos\/proxy\/\d+\?size=large$/);
+  assert.equal(
+    resolvePrimaryPhotoUrl({ baseURL: 'https://api.test', photoId: 9, photoReference: row.PhotoReference, photoUrl: '' }),
+    'https://api.test/api/photos/proxy/9?size=medium'
+  );
+  assert.equal(isGooglePhotoReference(row.PhotoReference), false, 'never billed as a Google photo');
+  assert.deepEqual(outsideCalls, []);
+});
+
+test('the public route can only submit photos as the owner', async () => {
+  const claims = ['site_og', 'google', 'site_logo', 'stock', 'mapillary', 'existing', 'SITE_OG'];
+  const photos = [...claims, 'user', 'owner', undefined].map((source, i) => ({
+    photoUrl: `https://x.example/${i}.jpg`, source, imageHash: 'a'.repeat(64), sourceUrl: IMAGE_URL, licenceBasis: 'implied_og'
+  }));
+  const ownerToken = jwt.sign({ role: 'clinic_owner' }, process.env.JWT_SECRET);
+  for (const token of [null, 'not-a-token', ownerToken]) {
+    store.draftPhotos = [];
+    const res = await call('POST', '/api/clinic-management/submissions', submission(photos), token);
+    assert.equal(res.status, 201);
+    assert.deepEqual(store.draftPhotos.map((d) => d.Source), ['user', 'user', 'user']);
+  }
+  store.photos = [];
+  await approve(1);
+  assert.deepEqual([...new Set(store.photos.map((r) => `${r.Source}/${r.LicenceBasis}`))], []);
+  await approve(store.drafts.length);
+  assert.deepEqual([...new Set(store.photos.map((r) => `${r.Source}/${r.LicenceBasis}`))], ['owner/explicit_grant']);
+});
+
+test('a signed-in admin may submit Google photos, but still not a website photo', async () => {
+  const photos = ['google', 'site_og'].map((source) => ({ photoUrl: 'https://x.example/1.jpg', source }));
+  await call('POST', '/api/clinic-management/submissions', submission(photos));
+  assert.deepEqual(store.draftPhotos.map((d) => d.Source), ['google']);
+});
+
+test('attaching needs an admin, a real image and its source', async () => {
+  const draftId = addDraft();
+  assert.equal((await call('PUT', `${ADMIN}/drafts/${draftId}/site-photo`, photoBody(), null)).status, 401);
+
+  const bad = [
+    { photoData: dataUrl(Buffer.from('<html><script>alert(1)</script></html>')) },
+    { photoData: 'data:image/svg+xml;base64,PHN2Zz4=' },
+    { photoData: 'data:text/html;base64,PHN2Zz4=' },
+    { photoData: undefined },
+    { photoData: dataUrl(Buffer.concat([jpeg('big'), Buffer.alloc(600 * 1024)])) },
+    { sourceUrl: undefined }, { sourceUrl: 'javascript:alert(1)' }, { sourceUrl: 'https://user:pw@x.example/a.jpg' },
+    { pageUrl: 'ftp://spa.example' }, { pageUrl: `https://spa.example/${'a'.repeat(1000)}` },
+    { fetchedAt: undefined }, { fetchedAt: 'yesterday' }, { fetchedAt: '2999-01-01' },
+    { etag: 'x'.repeat(501) }, { width: '800' }
+  ];
+  for (const over of bad) {
+    const res = await attach(draftId, over);
+    assert.equal(res.status, 400, JSON.stringify(over).slice(0, 80));
+    assert.equal(res.json.code, 'invalid_photo');
+  }
+  assert.equal(store.images.size, 0);
+
+  assert.equal((await attach(999)).status, 404);
+  assert.equal((await attach(addDraft({ Status: 'approved' }))).json.code, 'draft_closed');
+});
+
+test('the stored type is read from the bytes, not the label', async () => {
+  const draftId = addDraft();
+  assert.equal((await attach(draftId, { photoData: dataUrl(jpeg('x'), 'png') })).status, 200);
+  assert.equal([...store.images.values()][0].ContentType, 'image/jpeg');
+});
+
+test('attaching twice replaces the photo; a draft edit keeps, drops, but cannot forge it', async () => {
+  const draftId = addDraft();
+  await attach(draftId);
+  await attach(draftId, { photoData: dataUrl(jpeg('second')) });
+  assert.equal(store.draftPhotos.length, 1);
+
+  const draft = (await call('GET', `${ADMIN}/drafts/${draftId}`)).json;
+  const shown = (draft.draft || draft).photos[0];
+  assert.equal(shown.photoData, dataUrl(jpeg('second')));
+  assert.equal(draft.defaults?.photoSource ?? draft.defaultPhotoSource ?? 'user', 'user');
+
+  const edit = (photos) => call('PUT', `${ADMIN}/drafts/${draftId}`, { photos });
+  await edit([{ ...shown, sourceURL: 'https://forged.example/x.jpg' }, { source: 'user', photoUrl: 'https://x.example/u.jpg' }]);
+  assert.deepEqual(store.draftPhotos.map((d) => d.Source).sort(), ['site_og', 'user']);
+  assert.equal(store.draftPhotos.find((d) => d.ImageHash).SourceURL, IMAGE_URL);
+
+  await edit([]);
+  assert.equal(store.draftPhotos.length, 0);
+  await edit([{ source: 'site_og', photoUrl: 'https://forged.example/x.jpg', imageHash: 'a'.repeat(64) }]);
+  assert.equal(store.draftPhotos.length, 0);
+});
+
+test('a takedown removes every copy and keeps the photo from coming back', async () => {
+  const row = await publish();
+  const otherDraft = addDraft();
+  await attach(otherDraft);
+  store.deletedPhotos.push({ ...row, PhotoID: 1 });
+  const unrelated = await publish({ photoData: dataUrl(jpeg('other')), sourceUrl: 'https://b.example/b.jpg', pageUrl: 'https://b.example/' });
+
+  const body = { photoId: row.PhotoID, reason: 'Photographer complaint', requestedBy: 'p@example.com' };
+  assert.equal((await call('POST', `${ADMIN}/photo-takedowns`, body, null)).status, 401);
+  assert.equal((await call('POST', `${ADMIN}/photo-takedowns`, { photoId: row.PhotoID })).status, 400);
+
+  const res = await call('POST', `${ADMIN}/photo-takedowns`, body);
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json.removed, { live: 1, deletedClinics: 1, drafts: 2 });
+  assert.equal((await fetch(`${base}/api/photos/proxy/${row.PhotoID}`)).status, 404);
+  assert.deepEqual(store.photos.map((r) => r.PhotoID), [unrelated.PhotoID]);
+  assert.equal(store.images.size, 1);
+  assert.equal(store.blocks[0].reason, 'Photographer complaint');
+  assert.equal(store.blocks[0].requestedBy, 'p@example.com');
+  assert.equal(store.blocks[0].blockedBy, 'admin@example.com');
+
+  const draftId = addDraft();
+  const sameFile = await attach(draftId, { sourceUrl: 'https://elsewhere.example/copy.jpg' });
+  const sameAddress = await attach(draftId, { photoData: dataUrl(jpeg('recompressed')), sourceUrl: IMAGE_URL.replace('https', 'http') });
+  for (const blocked of [sameFile, sameAddress]) {
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.json.code, 'photo_blocked');
+  }
+  assert.equal((await attach(draftId, { photoData: dataUrl(jpeg('new')), sourceUrl: 'https://cdn.example/new.jpg' })).status, 200);
+});
+
+test('blockSite covers every later photo from that website', async () => {
+  const row = await publish();
+  const res = await call('POST', `${ADMIN}/photo-takedowns`, { photoId: row.PhotoID, blockSite: true, reason: 'Owner asked' });
+  assert.equal(res.json.blockedSite, 'spa.example');
+  const later = await attach(addDraft(), { photoData: dataUrl(jpeg('new')), sourceUrl: 'https://cdn.example/new.jpg', pageUrl: 'https://spa.example/home' });
+  assert.equal(later.json.code, 'photo_blocked');
+});
+
+test('a photo that is not live can be blocked by its address', async () => {
+  const res = await call('POST', `${ADMIN}/photo-takedowns`, { sourceUrl: IMAGE_URL, reason: 'Complaint' });
+  assert.equal(res.status, 200);
+  assert.equal((await attach(addDraft())).json.code, 'photo_blocked');
+});
+
+test('a block made after attaching still stops approval', async () => {
+  const draftId = addDraft();
+  await attach(draftId);
+  store.blocks.push({ BlockID: 5, siteHost: 'spa.example' });
+  const res = await approve(draftId);
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, 'photo_blocked');
+  assert.equal(store.photos.length, 0);
+});
+
+test('approving an edit of an existing clinic keeps its website photo and its Google photos', async () => {
+  const site = { PhotoID: 1, ClinicID: 5, PhotoReference: sitePhoto.siteImageReference('b'.repeat(64)), PhotoURL: '' };
+  const google = { PhotoID: 2, ClinicID: 5, PhotoReference: 'A'.repeat(60), PhotoURL: 'x' };
+  const upload = { PhotoID: 3, ClinicID: 5, PhotoReference: 'user-upload-1-0', PhotoURL: 'https://x.example/u.jpg' };
+  const ids = () => store.photos.map((r) => r.PhotoID).filter((id) => id < 10);
+  const merge = async (existing, photoSource, photos = []) => {
+    store.photos = [...existing];
+    const draftId = addDraft({ DuplicateClinicID: 5 });
+    photos.forEach((p) => store.draftPhotos.push({ DraftID: draftId, PhotoType: 'clinic', ...p }));
+    if (photoSource === 'attach') await attach(draftId);
+    assert.equal((await approve(draftId, { photoSource: photoSource === 'attach' ? 'user' : photoSource })).status, 200);
+  };
+  const userPhoto = { Source: 'user', PhotoURL: 'https://x.example/new.jpg' };
+  const googlePhoto = { Source: 'google', PhotoURL: 'https://maps.googleapis.com/maps/api/place/photo?photoreference=abc' };
+
+  await merge([site, google, upload], 'google');
+  assert.deepEqual(ids(), [1, 2, 3], 'nothing to replace them with');
+  await merge([site], 'google');
+  assert.deepEqual(ids(), [1], 'the only photo is not lost');
+  await merge([site, google, upload], 'google', [googlePhoto]);
+  assert.deepEqual(ids(), [1]);
+  await merge([site, google, upload], 'both', [userPhoto]);
+  assert.deepEqual(ids(), [1, 2]);
+  await merge([site, google, upload], 'user', [userPhoto]);
+  assert.deepEqual(ids(), [1]);
+  await merge([site, google, upload], 'attach');
+  assert.deepEqual(ids(), [2, 3], 'a new website photo replaces only the old one');
+  assert.deepEqual(outsideCalls, []);
+});
+
+test('before the migration: attaching says so, and approval works as before', async () => {
+  store.migrated = false;
+  const draftId = addDraft();
+  const res = await attach(draftId);
+  assert.equal(res.status, 503);
+  assert.equal(res.json.code, 'site_photos_not_set_up');
+
+  store.draftPhotos.push({ DraftID: draftId, Source: 'user', PhotoType: 'clinic', PhotoURL: 'https://x.example/u.jpg' });
+  assert.equal((await approve(draftId)).status, 200);
+  assert.equal(store.photos[0].Source, 'owner');
+  assert.ok(!statements.some(({ q }) => /ClinicPhotoImages|ClinicPhotoBlocks|SourcePageURL/.test(q) && !q.includes('SitePhotosReady')));
+});
+
+test('a non-Google photo URL that returns a web page or SVG is not served', async () => {
+  const shows = async (contentType, body) => {
+    const PhotoID = store.nextId++;
+    store.photos = [{ PhotoID, ClinicID: 5, PhotoReference: 'user-upload-1-0', PhotoURL: 'https://x.example/u' }];
+    store.remote = { data: body, headers: { 'content-type': contentType } };
+    const direct = await fetch(`${base}/api/photos/proxy/${PhotoID}?size=medium`);
+    const clinic = await fetch(`${base}/api/photos/clinic/5`);
+    return [direct.status, clinic.status, direct.headers.get('content-type')];
+  };
+  assert.deepEqual((await shows('text/html', Buffer.from('<html>not a photo</html>'))).slice(0, 2), [404, 404]);
+  assert.deepEqual((await shows('image/svg+xml', Buffer.from('<svg onload="x()"/>'))).slice(0, 2), [404, 404]);
+  assert.deepEqual(await shows('image/png', Buffer.from('png')), [200, 200, 'image/png']);
+  assert.deepEqual(await shows('application/octet-stream', jpeg('x')), [200, 200, 'image/jpeg']);
+});
+
+test('the migration only adds', () => {
+  const text = fs.readFileSync(path.join(__dirname, '..', 'migrations', 'addSitePhotos.sql'), 'utf8').replace(/--.*$/gm, '');
+  assert.doesNotMatch(text, /\b(DROP|DELETE|TRUNCATE|UPDATE|INSERT|ALTER\s+COLUMN)\b/i);
+  for (const [, column] of text.matchAll(/ALTER TABLE dbo\.DraftPhotos ADD (\w+ [^;]+);/g)) assert.match(column, / NULL$/);
+});

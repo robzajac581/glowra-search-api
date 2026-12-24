@@ -18,6 +18,22 @@ const {
   draftProceduresTableHasIsPromotionalColumn
 } = require('../../utils/procedureIsPromotionalColumn');
 
+/**
+ * The photos a submission may bring in, and the source to record for each.
+ *
+ * The route is public, so a caller may only submit photos as the clinic's own
+ * upload ('user', published as `owner`). Photos claiming another source are
+ * left out: the wizard and the admin editor echo a clinic's existing Google
+ * photos here, and calling those the owner's would be false. A signed-in admin
+ * may also send Google photos. Website photos never come this way; see
+ * sitePhotoService. (GLO-158)
+ */
+function submittedPhotos(photos, { isAdmin = false } = {}) {
+  return (photos || [])
+    .map((photo) => ({ ...photo, source: [undefined, null, '', 'owner'].includes(photo.source) ? 'user' : photo.source }))
+    .filter((photo) => photo.source === 'user' || (isAdmin && photo.source === 'google'));
+}
+
 class SubmissionService {
   /**
    * Generate a unique submission ID (e.g., GLW-2024-0042)
@@ -50,9 +66,10 @@ class SubmissionService {
   /**
    * Process a complete wizard submission
    * @param {object} submission - Full submission payload
+   * @param {{ isAdmin?: boolean }} [caller] - isAdmin: sent with a valid admin token
    * @returns {Promise<object>} Result with submissionId, draftId, status, duplicateWarning
    */
-  async processSubmission(submission) {
+  async processSubmission(submission, caller = {}) {
     // Validate the submission
     const validation = validateSubmission(submission);
     if (!validation.valid) {
@@ -169,9 +186,10 @@ class SubmissionService {
       const draftId = draftResult.recordset[0].DraftID;
 
       // Insert photos
-      if (submission.photos && submission.photos.length > 0) {
-        for (let i = 0; i < submission.photos.length; i++) {
-          const photo = submission.photos[i];
+      const photos = submittedPhotos(submission.photos, caller);
+      if (photos.length > 0) {
+        for (let i = 0; i < photos.length; i++) {
+          const photo = photos[i];
           const photoRequest = new sql.Request(transaction);
           photoRequest.input('draftID', sql.Int, draftId);
           photoRequest.input('photoType', sql.NVarChar, photo.photoType || 'clinic');
@@ -184,8 +202,7 @@ class SubmissionService {
           photoRequest.input('isPrimary', sql.Bit, photo.isPrimary ? 1 : 0);
           photoRequest.input('displayOrder', sql.Int, photo.displayOrder ?? i);
           photoRequest.input('caption', sql.NVarChar, photo.caption || null);
-          // Support source field for Google photos
-          photoRequest.input('source', sql.NVarChar, photo.source || 'user');
+          photoRequest.input('source', sql.NVarChar, photo.source);
 
           await photoRequest.query(`
             INSERT INTO DraftPhotos (
