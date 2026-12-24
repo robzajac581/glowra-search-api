@@ -51,6 +51,11 @@ EXEC(N'
   SET Source = ''owner'', LicenceBasis = ''explicit_grant''
   WHERE PhotoReference LIKE ''user-upload%'' AND Source = ''google'';
 
+  UPDATE dbo.ClinicPhotos
+  SET SourceURL = PhotoURL
+  WHERE Source = ''owner'' AND SourceURL IS NULL
+    AND PhotoURL LIKE ''http%'' AND PhotoURL NOT LIKE ''%key=%'';
+
   UPDATE dbo.ClinicPhotos SET FetchedAt = LastUpdated WHERE FetchedAt IS NULL;
 ');
 
@@ -74,6 +79,9 @@ BEGIN
     UPDATE dbo.DeletedClinicPhotos
     SET Source = CASE WHEN PhotoReference LIKE ''user-upload%'' THEN ''owner'' ELSE ''google'' END,
         LicenceBasis = CASE WHEN PhotoReference LIKE ''user-upload%'' THEN ''explicit_grant'' ELSE ''google_live'' END,
+        SourceURL = CASE WHEN PhotoReference LIKE ''user-upload%''
+                          AND PhotoURL LIKE ''http%'' AND PhotoURL NOT LIKE ''%key=%''
+                         THEN PhotoURL END,
         FetchedAt = LastUpdated
     WHERE Source IS NULL;
   ');

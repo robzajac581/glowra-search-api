@@ -258,7 +258,7 @@ class ClinicCreationService {
         request.input('displayOrder', sql.Int, displayOrder);
         request.input('photoType', sql.NVarChar(50), photo.photoType || 'clinic');
 
-        const provenance = provenanceSql(request, hasProvenance, ownerProvenance());
+        const provenance = provenanceSql(request, hasProvenance, ownerProvenance(photo.photoUrl));
 
         await request.query(`
           INSERT INTO ClinicPhotos (ClinicID, PhotoReference, PhotoURL, IsPrimary, DisplayOrder, LastUpdated${provenance.columns})

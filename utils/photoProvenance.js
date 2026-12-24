@@ -63,9 +63,12 @@ function toSourceUrl(url) {
   return redactApiKey(url.trim()).slice(0, 2000);
 }
 
-/** Provenance of a clinic's own upload: nothing was fetched from anywhere. */
-function ownerProvenance() {
-  return { source: 'owner', licenceBasis: 'explicit_grant', sourceUrl: null };
+/**
+ * Provenance of a clinic's own photo. `url` is where it was submitted from,
+ * when it was given as a URL rather than uploaded.
+ */
+function ownerProvenance(url) {
+  return { source: 'owner', licenceBasis: 'explicit_grant', sourceUrl: toSourceUrl(url) };
 }
 
 /** Provenance of a Google Places photo. */
@@ -123,7 +126,7 @@ function provenanceOfRow(row) {
     };
   }
   const own = String(row.PhotoReference || '').startsWith('user-upload');
-  return { ...(own ? ownerProvenance() : googleProvenance(null)), fetchedAt: row.LastUpdated };
+  return { ...(own ? ownerProvenance(row.PhotoURL) : googleProvenance(null)), fetchedAt: row.LastUpdated };
 }
 
 /** Reset the cache. Tests only. */

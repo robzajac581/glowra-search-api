@@ -119,6 +119,7 @@ const {
 } = require('./utils/photoUrl');
 // Which photo is a clinic's primary one is decided in one place (GLO-80).
 const {
+  primaryPhotoOrderSql,
   primaryPhotoSubquery,
   resolveClinicPrimaryPhotoUrl,
   tableHasPhotoProvenance
@@ -2241,9 +2242,14 @@ app.get('/api/clinics/:clinicId/photos', async (req, res) => {
     pool = await db.getConnection();
     const request = pool.request();
     request.input('clinicId', sql.Int, clinicId);
+    const hasProvenance = await tableHasPhotoProvenance(pool);
+    // "Primary" is the top row of the same ordering the list uses (GLO-80).
+    const primaryOnly = primary === 'true' || primary === '1';
+    let top = limit && !isNaN(parseInt(limit)) ? 'TOP ' + parseInt(limit) : '';
+    if (primaryOnly) top = 'TOP 1';
     
     let query = `
-      SELECT ${limit && !isNaN(parseInt(limit)) ? 'TOP ' + parseInt(limit) : ''}
+      SELECT ${top}
         PhotoID,
         PhotoReference,
         PhotoURL,
@@ -2257,12 +2263,7 @@ app.get('/api/clinics/:clinicId/photos', async (req, res) => {
       WHERE ClinicID = @clinicId
     `;
     
-    // Filter for primary photo only if requested
-    if (primary === 'true' || primary === '1') {
-      query += ' AND IsPrimary = 1';
-    }
-    
-    query += ' ORDER BY DisplayOrder ASC';
+    query += ` ORDER BY ${primaryPhotoOrderSql(hasProvenance)}`;
     
     const result = await request.query(query);
     

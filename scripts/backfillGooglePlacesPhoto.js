@@ -10,6 +10,7 @@
  */
 
 const { sql, db } = require('../db');
+const { primaryPhotoSubquery, tableHasPhotoProvenance } = require('../services/primaryPhoto');
 
 /**
  * Backfill photo for a single clinic
@@ -84,21 +85,15 @@ async function main() {
 
     // Find clinics with ClinicPhotos but missing/null GooglePlacesData.Photo
     // Get the primary photo (or first photo) for each clinic
+    const hasProvenance = await tableHasPhotoProvenance(pool);
     let query = `
-      WITH ClinicPrimaryPhotos AS (
-        SELECT 
-          ClinicID,
-          PhotoURL,
-          ROW_NUMBER() OVER (PARTITION BY ClinicID ORDER BY IsPrimary DESC, DisplayOrder ASC) as RowNum
-        FROM ClinicPhotos
-      )
       SELECT DISTINCT
         c.ClinicID,
         c.ClinicName,
         c.PlaceID,
         cpp.PhotoURL
       FROM Clinics c
-      INNER JOIN ClinicPrimaryPhotos cpp ON c.ClinicID = cpp.ClinicID AND cpp.RowNum = 1
+      INNER JOIN ${primaryPhotoSubquery(hasProvenance)} cpp ON c.ClinicID = cpp.ClinicID AND cpp.RowNum = 1
       LEFT JOIN GooglePlacesData g ON c.ClinicID = g.ClinicID
       WHERE 
         (g.ClinicID IS NULL OR g.Photo IS NULL OR g.Photo = '')
