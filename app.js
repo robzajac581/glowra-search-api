@@ -85,7 +85,8 @@ app.use(express.urlencoded({ limit: '15mb', extended: true }));
 // Photo cache configuration (shared with the refresh job so cache keys match)
 const { PHOTO_CACHE_DIR, PHOTO_CACHE_DURATION, PHOTO_SIZES, cacheKeyForPhoto } = require('./utils/photoCache');
 const { photoBudget } = require('./utils/googlePhotoBudget');
-const { logBilledPhotoFetch } = require('./utils/photoCallerLog');
+const { logBilledPhotoFetch, logBlockedPhotoFetch } = require('./utils/photoCallerLog');
+const { mayNotBillPhoto } = require('./utils/outdatedBrowser');
 // GLO-144: Google photo references are refreshed only when one breaks.
 const { photoRefreshOnFailure, isBrokenReferenceError } = require('./utils/photoRefreshOnFailure');
 const { isPhotoHidden, visiblePhotoSql } = require('./utils/hiddenPhotos');
@@ -245,11 +246,11 @@ app.get('/api/provider-photos/:providerId', async (req, res) => {
 });
 
 /**
- * Response when the Google photo budget (GLO-76) is exhausted: an expired
- * cached copy if there is one, otherwise a 503 the frontend renders as its
- * placeholder. Never cached downstream, so photos return once the window rolls.
+ * Response when we won't call Google for a photo: an expired cached copy if
+ * there is one, otherwise a 503 the frontend renders as its placeholder. The
+ * 503 is never cached downstream, so photos return once the reason is gone.
  */
-async function sendPhotoBudgetExhausted(res, { cacheFilePath, staleCache, cacheKey }) {
+async function sendPhotoWithoutGoogle(res, { cacheFilePath, staleCache, cacheKey }, { headers, reason, retryAfter }) {
   if (staleCache) {
     try {
       const stalePhoto = await fs.readFile(cacheFilePath);
@@ -257,7 +258,7 @@ async function sendPhotoBudgetExhausted(res, { cacheFilePath, staleCache, cacheK
         'Content-Type': staleCache.meta.contentType || 'image/jpeg',
         'Cache-Control': 'public, max-age=300',
         'X-Cache': 'STALE',
-        'X-Photo-Budget': 'exhausted',
+        ...headers,
         'Last-Modified': staleCache.stats.mtime.toUTCString(),
         'ETag': `"${cacheKey}-stale"`
       });
@@ -266,11 +267,28 @@ async function sendPhotoBudgetExhausted(res, { cacheFilePath, staleCache, cacheK
       // Fall through to the 503.
     }
   }
-  return res.status(503).set({
-    'Retry-After': String(photoBudget.retryAfterSeconds()),
-    'Cache-Control': 'no-store',
-    'X-Photo-Budget': 'exhausted'
-  }).json({ error: 'Photo temporarily unavailable', reason: 'photo_budget_exhausted' });
+  if (retryAfter !== undefined) res.set('Retry-After', String(retryAfter));
+  return res.status(503)
+    .set({ 'Cache-Control': 'no-store', ...headers })
+    .json({ error: 'Photo temporarily unavailable', reason });
+}
+
+/** The Google photo budget (GLO-76) is spent. */
+function sendPhotoBudgetExhausted(res, cache) {
+  return sendPhotoWithoutGoogle(res, cache, {
+    headers: { 'X-Photo-Budget': 'exhausted' },
+    reason: 'photo_budget_exhausted',
+    retryAfter: photoBudget.retryAfterSeconds()
+  });
+}
+
+/** The caller is not one we pay Google for (utils/outdatedBrowser.js). */
+function sendPhotoBlocked(req, res, photoId, cache) {
+  logBlockedPhotoFetch(req, photoId);
+  return sendPhotoWithoutGoogle(res, cache, {
+    headers: { 'X-Photo-Blocked': 'outdated-browser' },
+    reason: 'outdated_browser'
+  });
 }
 
 /**
@@ -414,6 +432,9 @@ app.get('/api/photos/clinic/:clinicId', async (req, res) => {
       // Cache miss or expired - continue to fetch from Google
     }
 
+    if (isGooglePhoto && mayNotBillPhoto(req)) {
+      return sendPhotoBlocked(req, res, clinic.PrimaryPhotoID, { cacheFilePath, staleCache, cacheKey });
+    }
     // GLO-76: every Google fetch is billed; stop at the configured budget.
     if (isGooglePhoto && !photoBudget.tryAcquire()) {
       return sendPhotoBudgetExhausted(res, { cacheFilePath, staleCache, cacheKey });
@@ -628,6 +649,9 @@ app.get('/api/photos/proxy/:photoId', async (req, res) => {
     // GLO-76: every Google fetch is billed; stop at the configured budget.
     // (A null photoURL means the key is missing; that path fails below anyway.)
     const isBilledFetch = Boolean(photoURL) && isGooglePhotoReference(photo.PhotoReference);
+    if (isBilledFetch && mayNotBillPhoto(req)) {
+      return sendPhotoBlocked(req, res, photo.PhotoID, { cacheFilePath, staleCache, cacheKey });
+    }
     if (isBilledFetch && !photoBudget.tryAcquire()) {
       return sendPhotoBudgetExhausted(res, { cacheFilePath, staleCache, cacheKey });
     }

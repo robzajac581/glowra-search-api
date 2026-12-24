@@ -19,13 +19,16 @@ const axios = require('axios');
 const { db } = require('../db');
 const { photoBudget } = require('../utils/googlePhotoBudget');
 const { describePhotoCaller, logBilledPhotoFetch, MAX_USER_AGENT } = require('../utils/photoCallerLog');
-const { PHOTO_CACHE_DIR, cacheKeyForPhoto } = require('../utils/photoCache');
+const { isOutdatedDesktopBrowser } = require('../utils/outdatedBrowser');
+const { PHOTO_CACHE_DIR, PHOTO_CACHE_DURATION, cacheKeyForPhoto } = require('../utils/photoCache');
 
 express.application.listen = function noopListen() { return { close() {} }; };
 photoBudget.hydrate = async () => 0;
 let budgetLeft = true;
-photoBudget.tryAcquire = () => budgetLeft;
-axios.get = async () => ({ data: Buffer.from('img'), headers: { 'content-type': 'image/jpeg' } });
+let budgetSpent = 0;
+photoBudget.tryAcquire = () => { if (budgetLeft) budgetSpent += 1; return budgetLeft; };
+let googleCalls = 0;
+axios.get = async () => { googleCalls += 1; return { data: Buffer.from('img'), headers: { 'content-type': 'image/jpeg' } }; };
 
 const PHOTO_ID = 992001;
 const GOOGLE_REF = 'AcJnMuF' + 'x'.repeat(60);
@@ -71,7 +74,7 @@ before(async () => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
   console.log = (...args) => {
-    if (String(args[0]).startsWith('[photo-fetch]')) lines.push(args[0]);
+    if (/^\[photo-(fetch|blocked)\]/.test(String(args[0]))) lines.push(args[0]);
     else realLog(...args);
   };
 });
@@ -85,6 +88,8 @@ after(async () => {
 beforeEach(async () => {
   lines = [];
   budgetLeft = true;
+  budgetSpent = 0;
+  googleCalls = 0;
   await clearCache();
 });
 
@@ -129,6 +134,9 @@ describe('billed photo fetch logging', () => {
     budgetLeft = false;
     const res = await fetch(`${baseUrl}/api/photos/proxy/${PHOTO_ID}`, { headers: HEADERS });
     assert.equal(res.status, 503);
+    assert.equal(res.headers.get('x-photo-budget'), 'exhausted');
+    assert.notEqual(res.headers.get('retry-after'), null);
+    assert.equal((await res.json()).reason, 'photo_budget_exhausted');
     assert.deepEqual(lines, []);
   });
 
@@ -153,4 +161,74 @@ test('robots.txt blocks the photo routes and nothing else', async () => {
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type'), /text\/plain/);
   assert.equal(await res.text(), 'User-agent: *\nDisallow: /api/photos/\n');
+});
+
+describe('outdated desktop browsers do not trigger billed fetches', () => {
+  const chrome = (version, os = 'Macintosh; Intel Mac OS X 10_15_7') =>
+    `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version}.0.0.0 Safari/537.36`;
+  const OLD = { 'user-agent': chrome(131) };
+  const CURRENT = { 'user-agent': chrome(159) };
+  const routes = () => [
+    ['proxy', `${baseUrl}/api/photos/proxy/${PHOTO_ID}?size=large`],
+    ['clinic', `${baseUrl}/api/photos/clinic/${clinicRow.ClinicID}`]
+  ];
+
+  test('refused on both routes: no Google call, no budget used, one log line', async () => {
+    for (const [name, url] of routes()) {
+      lines = [];
+      const res = await fetch(url, { headers: OLD });
+      assert.equal(res.status, 503, name);
+      assert.equal(res.headers.get('cache-control'), 'no-store', name);
+      assert.equal(res.headers.get('x-photo-blocked'), 'outdated-browser', name);
+      assert.equal(res.headers.get('x-photo-budget'), null, name);
+      assert.equal((await res.json()).reason, 'outdated_browser', name);
+      assert.deepEqual(lines, [`[photo-blocked] photo=${PHOTO_ID} ua="${chrome(131)}" sec-fetch=none`], name);
+    }
+    assert.equal(googleCalls, 0);
+    assert.equal(budgetSpent, 0);
+  });
+
+  test('still served a saved photo, fresh or expired', async () => {
+    for (const [name, url] of routes()) {
+      await clearCache();
+      assert.equal((await fetch(url, { headers: CURRENT })).status, 200, name);
+      const fresh = await fetch(url, { headers: OLD });
+      assert.equal(fresh.status, 200, name);
+      assert.equal(fresh.headers.get('x-cache'), 'HIT', name);
+
+      const file = path.join(PHOTO_CACHE_DIR, `${cacheKeyForPhoto(PHOTO_ID, 'large')}.jpg`);
+      const expired = new Date(Date.now() - PHOTO_CACHE_DURATION - 60000);
+      await fs.utimes(file, expired, expired);
+      const calls = googleCalls;
+      const stale = await fetch(url, { headers: OLD });
+      assert.equal(stale.status, 200, name);
+      assert.equal(stale.headers.get('x-cache'), 'STALE', name);
+      assert.equal(googleCalls, calls, name);
+    }
+  });
+
+  test('a current browser is billed and logged as before', async () => {
+    assert.equal((await fetch(routes()[0][1], { headers: CURRENT })).status, 200);
+    assert.equal(googleCalls, 1);
+    assert.equal(budgetSpent, 1);
+    assert.match(lines[0], /^\[photo-fetch\]/);
+  });
+
+  test('which user agents count as outdated', () => {
+    const old = (ua, min = 132) => isOutdatedDesktopBrowser(ua, min);
+    // The user agents seen on 2026-12-24.
+    for (const v of [116, 119, 120, 123, 131]) assert.equal(old(chrome(v)), true, `Chrome ${v}`);
+    assert.equal(old('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/101.0.4951.64 Safari/537.36 Edg/101.0.1210.47'), true);
+
+    assert.equal(old(chrome(132)), false);
+    assert.equal(old(chrome(159)), false);
+    assert.equal(old('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15'), false);
+    assert.equal(old('Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:115.0) Gecko/20100101 Firefox/115.0'), false);
+    assert.equal(old('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0.0.0 Mobile/15E148 Safari/604.1'), false);
+    assert.equal(old('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/27.0 Chrome/125.0.0.0 Mobile Safari/537.36'), false);
+    assert.equal(old('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/27.0 Chrome/125.0.0.0 Safari/537.36'), false);
+    assert.equal(old(undefined), false);
+    assert.equal(old('TestBot/1.0'), false);
+    assert.equal(old(chrome(101), 0), false, '0 turns the block off');
+  });
 });
