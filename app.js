@@ -68,6 +68,15 @@ const corsOptions = {
 app.set('trust proxy', true);
 
 app.use(cors(corsOptions));
+
+// Crawl rules for this host (www.glowra.com has its own robots.txt). Photo URLs
+// are off limits because an uncached one is a billed Google call. The rest of the
+// API stays open: search engines need it to render our clinic pages.
+app.get('/robots.txt', (req, res) => {
+  res.set('Cache-Control', 'public, max-age=3600');
+  res.type('text/plain').send('User-agent: *\nDisallow: /api/photos/\n');
+});
+
 // Increase JSON body size limit to support base64 image uploads
 // Base64 encoding increases file size by ~33%, so 15MB covers 10MB files
 app.use(express.json({ limit: '15mb' }));
@@ -76,6 +85,7 @@ app.use(express.urlencoded({ limit: '15mb', extended: true }));
 // Photo cache configuration (shared with the refresh job so cache keys match)
 const { PHOTO_CACHE_DIR, PHOTO_CACHE_DURATION, cacheKeyForPhoto } = require('./utils/photoCache');
 const { photoBudget } = require('./utils/googlePhotoBudget');
+const { logBilledPhotoFetch } = require('./utils/photoCallerLog');
 // GLO-144: Google photo references are refreshed only when one breaks.
 const { photoRefreshOnFailure, isBrokenReferenceError } = require('./utils/photoRefreshOnFailure');
 const { isPhotoHidden, visiblePhotoSql } = require('./utils/hiddenPhotos');
@@ -408,6 +418,7 @@ app.get('/api/photos/clinic/:clinicId', async (req, res) => {
     if (isGooglePhoto && !photoBudget.tryAcquire()) {
       return sendPhotoBudgetExhausted(res, { cacheFilePath, staleCache, cacheKey });
     }
+    if (isGooglePhoto) logBilledPhotoFetch(req, clinic.PrimaryPhotoID);
 
     // Fetch from Google Places API with authentication
     // The photoURL already contains the photo reference and API key
@@ -615,9 +626,11 @@ app.get('/api/photos/proxy/:photoId', async (req, res) => {
 
     // GLO-76: every Google fetch is billed; stop at the configured budget.
     // (A null photoURL means the key is missing; that path fails below anyway.)
-    if (photoURL && isGooglePhotoReference(photo.PhotoReference) && !photoBudget.tryAcquire()) {
+    const isBilledFetch = Boolean(photoURL) && isGooglePhotoReference(photo.PhotoReference);
+    if (isBilledFetch && !photoBudget.tryAcquire()) {
       return sendPhotoBudgetExhausted(res, { cacheFilePath, staleCache, cacheKey });
     }
+    if (isBilledFetch) logBilledPhotoFetch(req, photo.PhotoID);
 
     // Fetch from Google Places API with authentication
     try {
