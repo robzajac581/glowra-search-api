@@ -7,6 +7,7 @@ const {
   buildIndexableClinics,
   fetchIndexableClinics
 } = require('../services/indexableClinics');
+const { _resetIsPromotionalColumnCache } = require('../utils/procedureIsPromotionalColumn');
 
 const BASE = 'https://api.example.test';
 
@@ -107,7 +108,7 @@ test('SQL enforces the complete-data bar and excludes deleted clinics', () => {
   assert.match(CLINICS_SQL, /GoogleRating IS NOT NULL/);
   assert.match(CLINICS_SQL, /DeletedClinics/);
   // Read-only.
-  for (const q of [CLINICS_SQL, proceduresSql('p.PriceUnit')]) {
+  for (const q of [CLINICS_SQL, proceduresSql('p.PriceUnit', 'p.IsPromotional')]) {
     assert.ok(!/\b(INSERT|UPDATE|DELETE|DROP|MERGE)\b/i.test(q));
   }
 });
@@ -119,6 +120,7 @@ test('fetch runs a fixed number of queries, sequentially, regardless of clinic c
   const pool = {
     request() {
       return {
+        input() { return this; },
         async query(q) {
           inFlight += 1;
           maxInFlight = Math.max(maxInFlight, inFlight);
@@ -136,7 +138,7 @@ test('fetch runs a fixed number of queries, sequentially, regardless of clinic c
   };
   const out = await fetchIndexableClinics(pool, { baseURL: BASE });
   assert.strictEqual(out.length, 2);
-  assert.ok(queries.length <= 3, `expected <= 3 queries, got ${queries.length}`);
+  assert.ok(queries.length <= 4, `expected <= 4 queries, got ${queries.length}`);
   assert.strictEqual(maxInFlight, 1);
 });
 
@@ -157,4 +159,50 @@ test('clinics query selects the timestamps behind updatedAt', () => {
   assert.match(CLINICS_SQL, /c\.LastRatingUpdate/);
   assert.match(CLINICS_SQL, /g\.LastUpdated AS GpLastUpdated/);
   assert.match(CLINICS_SQL, /MAX\(LastUpdated\) AS PhotosLastUpdated/);
+});
+
+test('isPromotional is true, false, or left out when not assessed (GLO-143)', () => {
+  const values = [true, false, null, undefined, 1, 0];
+  const rows = procRows(7, values.length).map((r, i) => ({ ...r, IsPromotional: values[i] }));
+  const [c] = buildIndexableClinics([clinicRow()], rows, { baseURL: BASE });
+  assert.deepStrictEqual(
+    c.procedures.map(p => ('isPromotional' in p ? p.isPromotional : 'absent')),
+    [true, false, 'absent', 'absent', true, false]
+  );
+});
+
+// Fake DB: serves IsPromotional only if the column exists, and fails like SQL
+// Server would if the query names a column that is missing.
+function promotionalPool(hasColumn) {
+  return {
+    request() {
+      const inputs = {};
+      return {
+        input(name, type, value) { inputs[name] = value; return this; },
+        async query(q) {
+          if (/INFORMATION_SCHEMA/.test(q)) {
+            const exists = /'IsPromotional'/.test(q) ? hasColumn && inputs.tableName === 'Procedures' : true;
+            return { recordset: exists ? [{ ok: 1 }] : [] };
+          }
+          if (/FROM Clinics c/.test(q)) return { recordset: [clinicRow()] };
+          const readsColumn = /p\.IsPromotional/.test(q);
+          if (readsColumn && !hasColumn) throw new Error("Invalid column name 'IsPromotional'.");
+          return { recordset: procRows(7, 3, { IsPromotional: readsColumn ? true : null }) };
+        }
+      };
+    }
+  };
+}
+
+test('fetch returns isPromotional when the column exists, and still works when it does not', async (t) => {
+  t.after(_resetIsPromotionalColumnCache);
+
+  _resetIsPromotionalColumnCache();
+  const [withColumn] = await fetchIndexableClinics(promotionalPool(true), { baseURL: BASE });
+  assert.ok(withColumn.procedures.every(p => p.isPromotional === true));
+
+  _resetIsPromotionalColumnCache();
+  const [without] = await fetchIndexableClinics(promotionalPool(false), { baseURL: BASE });
+  assert.strictEqual(without.procedures.length, 3);
+  assert.ok(without.procedures.every(p => !('isPromotional' in p)));
 });

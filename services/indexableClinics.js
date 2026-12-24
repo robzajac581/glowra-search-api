@@ -21,6 +21,10 @@ const {
   proceduresTableHasPriceUnitColumn,
   innerProcedurePriceUnitSelectSql
 } = require('../utils/procedurePriceUnitColumn');
+const {
+  proceduresTableHasIsPromotionalColumn,
+  innerProcedureIsPromotionalSelectSql
+} = require('../utils/procedureIsPromotionalColumn');
 
 const MIN_PRICED_PROCEDURES = 3;
 const MIN_PHOTOS = 1;
@@ -85,9 +89,9 @@ const CLINICS_SQL = `
 
 // Same de-duplication as GET /api/clinics/:clinicId/procedures (one row per
 // name + category), restricted to clinics that can pass the bar.
-function proceduresSql(priceUnitSelect) {
+function proceduresSql(priceUnitSelect, isPromotionalSelect) {
   return `
-  SELECT ClinicID, ProcedureID, ProcedureName, AverageCost, PriceUnit, Category
+  SELECT ClinicID, ProcedureID, ProcedureName, AverageCost, PriceUnit, IsPromotional, Category
   FROM (
     SELECT
       p.ClinicID,
@@ -95,6 +99,7 @@ function proceduresSql(priceUnitSelect) {
       p.ProcedureName,
       p.AverageCost,
       ${priceUnitSelect},
+      ${isPromotionalSelect},
       cat.Category,
       ROW_NUMBER() OVER (
         PARTITION BY p.ClinicID, p.ProcedureName, cat.Category ORDER BY p.ProcedureID
@@ -151,7 +156,12 @@ function buildIndexableClinics(clinicRows, procedureRows, { baseURL } = {}) {
       procedureName: trimOrNull(p.ProcedureName),
       category: trimOrNull(p.Category),
       price: toNumberOrNull(p.AverageCost),
-      ...(priceUnit ? { priceUnit } : {})
+      ...(priceUnit ? { priceUnit } : {}),
+      // GLO-72: null means "not assessed", so the key is left out, never false.
+      // Same rule as optionalIsPromotional() in app.js.
+      ...(p.IsPromotional === null || p.IsPromotional === undefined
+        ? {}
+        : { isPromotional: p.IsPromotional === true || p.IsPromotional === 1 })
     });
   }
 
@@ -208,11 +218,15 @@ function buildIndexableClinics(clinicRows, procedureRows, { baseURL } = {}) {
 
 async function fetchIndexableClinics(pool, { baseURL } = {}) {
   const hasPriceUnit = await proceduresTableHasPriceUnitColumn(pool);
+  const hasIsPromotional = await proceduresTableHasIsPromotionalColumn(pool);
   // Sequential, not parallel: two queries, one at a time, on a 5-DTU database.
   const clinicResult = await pool.request().query(CLINICS_SQL);
   const procedureResult = await pool
     .request()
-    .query(proceduresSql(innerProcedurePriceUnitSelectSql(hasPriceUnit)));
+    .query(proceduresSql(
+      innerProcedurePriceUnitSelectSql(hasPriceUnit),
+      innerProcedureIsPromotionalSelectSql(hasIsPromotional)
+    ));
   return buildIndexableClinics(clinicResult.recordset, procedureResult.recordset, { baseURL });
 }
 
