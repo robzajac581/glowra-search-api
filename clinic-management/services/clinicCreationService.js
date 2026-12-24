@@ -14,7 +14,7 @@ const {
   siteHost,
   sitePhotosReady
 } = require('../../utils/sitePhoto');
-const { isPhotoProxyUrl } = require('../../utils/photoUrl');
+const { isPhotoProxyUrl, proxiedPhotoId } = require('../../utils/photoUrl');
 const { assertNotBlocked, SitePhotoError } = require('./sitePhotoService');
 const draftService = require('./draftService');
 const duplicateDetectionService = require('./duplicateDetectionService');
@@ -81,6 +81,7 @@ class ClinicCreationService {
 
     try {
       await transaction.begin();
+      await draftService.lockOpenDraft(draftId, transaction);
 
       // Check if this is an update to existing clinic (merge scenario)
       // Note: draft is now normalized to camelCase by draftService.getDraftById
@@ -216,7 +217,7 @@ class ClinicCreationService {
       }
 
       // Update draft status
-      await draftService.updateStatus(draftId, 'approved', reviewedBy);
+      await draftService.updateStatus(draftId, 'approved', reviewedBy, transaction);
 
       await transaction.commit();
 
@@ -421,6 +422,12 @@ class ClinicCreationService {
    * Google photos, when 'user' uploads take over, or when the PlaceID changed
    * and they show another business. (GLO-158)
    *
+   * An edit also sends back links to the live photos it wants to keep. If it
+   * lists any, that list decides about uploads and Google photos: listed ones
+   * stay, even next to new uploads, and unlisted ones were removed by the
+   * editor. New Google photos still replace all the old ones, which they would
+   * otherwise duplicate.
+   *
    * @param {boolean} placeIdChanged - the draft gives the clinic another PlaceID
    */
   async replacePhotos(clinicId, draft, photoSource, placeIdChanged, transaction) {
@@ -428,15 +435,20 @@ class ClinicCreationService {
     const hasSitePhoto = photos.some(isSiteDraftPhoto);
     const usesUserPhotos = photoSource !== 'google' && photos.some(p => p.source !== 'google' && !isSiteDraftPhoto(p));
     const usesGooglePhotos = photoSource === 'google' || photoSource === 'both';
-    if (!hasSitePhoto && !usesUserPhotos && !usesGooglePhotos) return;
+    const keptIds = await this.keptPhotoIds(clinicId, draft, transaction);
+    const listsKept = keptIds.length > 0;
+    if (!hasSitePhoto && !usesUserPhotos && !usesGooglePhotos && !listsKept) return;
 
     const bringsGooglePhotos = usesGooglePhotos && photos.some(p => p.source === 'google');
-    const replacesGoogle = bringsGooglePhotos || placeIdChanged || (usesUserPhotos && !usesGooglePhotos);
+    const replacesAllGoogle = bringsGooglePhotos || placeIdChanged;
+    const replacesGoogle = replacesAllGoogle || listsKept || (usesUserPhotos && !usesGooglePhotos);
+    // Integers read from the database, so safe to write into the SQL.
+    const unlisted = listsKept ? ` AND PhotoID NOT IN (${keptIds.join(', ')})` : '';
 
     const replaced = [
       hasSitePhoto && "PhotoReference LIKE 'site-image-%'",
-      usesUserPhotos && "PhotoReference LIKE 'user-upload%'",
-      replacesGoogle && `NOT ${ownPhotoSql()}`
+      (usesUserPhotos || listsKept) && `(PhotoReference LIKE 'user-upload%'${unlisted})`,
+      replacesGoogle && `(NOT ${ownPhotoSql()}${replacesAllGoogle ? '' : unlisted})`
     ].filter(Boolean);
     if (replaced.length > 0) {
       await transaction.request()
@@ -445,6 +457,17 @@ class ClinicCreationService {
     }
 
     await this.handlePhotos(clinicId, draft, photoSource, transaction);
+  }
+
+  /** PhotoIDs of this clinic's live photos that the draft links to. Other clinics' IDs don't count. */
+  async keptPhotoIds(clinicId, draft, transaction) {
+    const linked = new Set((draft.photos || []).map((photo) => proxiedPhotoId(photo.photoUrl)));
+    linked.delete(null);
+    if (linked.size === 0) return [];
+    const { recordset } = await transaction.request()
+      .input('clinicId', sql.Int, clinicId)
+      .query('SELECT PhotoID FROM ClinicPhotos WHERE ClinicID = @clinicId');
+    return recordset.map((row) => row.PhotoID).filter((id) => linked.has(id));
   }
 
   /** Does the clinic have any photo right now, inside this transaction? */
@@ -597,7 +620,7 @@ class ClinicCreationService {
     }
 
     // Update draft status
-    await draftService.updateStatus(draft.draftId, 'merged', reviewedBy);
+    await draftService.updateStatus(draft.draftId, 'merged', reviewedBy, transaction);
 
     return {
       clinicId,

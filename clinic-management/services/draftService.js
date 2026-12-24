@@ -11,6 +11,7 @@ const {
   draftProceduresTableHasIsPromotionalColumn
 } = require('../../utils/procedureIsPromotionalColumn');
 const { sitePhotosReady } = require('../../utils/sitePhoto');
+const { CLOSED_STATUSES, SitePhotoError } = require('./sitePhotoService');
 
 /**
  * Shared WHERE fragments for ClinicDrafts list + count (same filters, same order of params).
@@ -586,11 +587,28 @@ class DraftService {
   }
 
   /**
-   * Update draft status
+   * Hold a draft for approval until `transaction` ends. Throws a 409 if it was
+   * already approved, merged or rejected, so approving twice can't publish a
+   * clinic twice. A rejected draft must be set back to pending_review first.
    */
-  async updateStatus(draftId, status, reviewedBy = null) {
-    const pool = await db.getConnection();
-    const request = pool.request();
+  async lockOpenDraft(draftId, transaction) {
+    const { recordset } = await transaction.request()
+      .input('draftID', sql.Int, draftId)
+      .query('SELECT Status FROM ClinicDrafts WITH (UPDLOCK, ROWLOCK) WHERE DraftID = @draftID');
+    const status = recordset[0]?.Status;
+    if (CLOSED_STATUSES.includes(status)) {
+      throw new SitePhotoError(409, 'draft_closed', `Draft is already ${status}`);
+    }
+  }
+
+  /**
+   * Update draft status. With a `transaction` the change is part of it, and
+   * nothing is returned: reading the draft back uses another connection, which
+   * would wait on this transaction's own lock.
+   */
+  async updateStatus(draftId, status, reviewedBy = null, transaction = null) {
+    const connection = transaction || await db.getConnection();
+    const request = connection.request();
     request.input('draftID', sql.Int, draftId);
     request.input('status', sql.NVarChar, status);
     request.input('reviewedBy', sql.NVarChar, reviewedBy || null);
@@ -604,7 +622,7 @@ class DraftService {
       WHERE DraftID = @draftID
     `);
 
-    return await this.getDraftById(draftId);
+    return transaction ? undefined : await this.getDraftById(draftId);
   }
 
   /**

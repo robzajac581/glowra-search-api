@@ -331,6 +331,7 @@ async function getImage(pool, imageHash) {
 
 module.exports = {
   MAX_IMAGE_BYTES,
+  CLOSED_STATUSES,
   SitePhotoError,
   parseSitePhoto,
   assertNotBlocked,

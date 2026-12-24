@@ -45,7 +45,7 @@ function run(text, p) {
   if (q.includes('INFORMATION_SCHEMA')) return rows([]);
 
   // Drafts
-  if (q.startsWith('SELECT Status FROM ClinicDrafts')) return rows(store.drafts.filter((d) => d.DraftID === p.draftId));
+  if (q.startsWith('SELECT Status FROM ClinicDrafts')) return rows(store.drafts.filter((d) => d.DraftID === (p.draftId ?? p.draftID)));
   if (q.startsWith('INSERT INTO ClinicDrafts')) {
     const DraftID = store.drafts.length + 1;
     store.drafts.push({ DraftID, Status: 'pending_review', ClinicName: p.clinicName, Category: 'Medical', PlaceID: p.placeID, DuplicateClinicID: p.duplicateClinicID });
@@ -121,12 +121,14 @@ function run(text, p) {
     return rows([]);
   }
   if (q.startsWith('DELETE FROM ClinicPhotos WHERE ClinicID')) {
-    const drops = new Set([
-      q.includes("(PhotoReference LIKE 'site-image-%'") && 'site',
-      /[( ]PhotoReference LIKE 'user-upload%'( OR NOT|\))/.test(q.replace(/NOT \([^)]*\)/, 'NOT')) && 'user',
-      q.includes('NOT (PhotoReference') && 'google'
-    ]);
-    store.photos = store.photos.filter((r) => r.ClinicID !== p.clinicId || !drops.has(kind(r)));
+    // Evaluate the real condition, translated to JavaScript.
+    const condition = q.slice(q.indexOf('AND (') + 4)
+      .replaceAll("PhotoReference LIKE 'user-upload%'", "kind === 'user'")
+      .replaceAll("PhotoReference LIKE 'site-image-%'", "kind === 'site'")
+      .replace(/PhotoID NOT IN \(([\d, ]+)\)/g, '![$1].includes(id)')
+      .replaceAll(' AND ', ' && ').replaceAll(' OR ', ' || ').replaceAll('NOT ', '!');
+    const goes = new Function('kind', 'id', `return ${condition};`);
+    store.photos = store.photos.filter((r) => r.ClinicID !== p.clinicId || !goes(kind(r), r.PhotoID));
     return rows([]);
   }
   if (q.startsWith('SELECT TOP 1 PhotoID FROM ClinicPhotos')) return rows(store.photos.filter((r) => r.ClinicID === p.clinicId));
@@ -143,12 +145,45 @@ function run(text, p) {
   return rows([]);
 }
 
-function makeRequest() {
+/** `transaction` is the one the statement runs in, or undefined for the pool. */
+function makeRequest(transaction) {
   const inputs = {};
   return {
     input(name, _type, value) { inputs[name] = value; return this; },
-    async query(text) { return run(text, inputs); }
+    async query(text) {
+      if (/FROM ClinicDrafts WITH \(UPDLOCK/.test(text)) await transaction.lock();
+      if (/UPDATE ClinicDrafts/.test(text) && lockHolder && lockHolder !== transaction) {
+        throw new Error('self-deadlock: another connection updates the locked draft');
+      }
+      if (store.failOn?.test(text)) throw new Error('database error');
+      return run(text, inputs);
+    }
   };
+}
+
+// Stands in for the lock on a draft row, held until its transaction ends.
+let lockHolder = null;
+let lockFree = Promise.resolve();
+
+/** A transaction that holds the draft lock and undoes its writes on rollback. */
+function makeTransaction() {
+  let before = null;
+  let release = null;
+  const end = () => { lockHolder = null; release?.(); };
+  const transaction = {
+    begin: async () => {},
+    async lock() {
+      const wait = lockFree;
+      lockFree = new Promise((resolve) => { release = resolve; });
+      await wait;
+      lockHolder = transaction;
+      before = { photos: [...store.photos], places: [...store.places], drafts: store.drafts.map((d) => ({ ...d })) };
+    },
+    commit: async () => end(),
+    rollback: async () => { Object.assign(store, before); end(); },
+    request: () => makeRequest(transaction)
+  };
+  return transaction;
 }
 
 const real = { Request: sql.Request, Transaction: sql.Transaction, getConnection: db.getConnection, get: axios.get, post: axios.post };
@@ -157,11 +192,9 @@ let base;
 const adminToken = jwt.sign({ adminUserId: 1, email: 'admin@example.com', role: 'admin' }, process.env.JWT_SECRET);
 
 before(async () => {
-  sql.Request = function FakeRequest() { return makeRequest(); };
-  sql.Transaction = function FakeTransaction() {
-    return { begin: async () => {}, commit: async () => {}, rollback: async () => {}, request: makeRequest };
-  };
-  db.getConnection = async () => ({ request: makeRequest });
+  sql.Request = function FakeRequest(transaction) { return makeRequest(transaction); };
+  sql.Transaction = function FakeTransaction() { return makeTransaction(); };
+  db.getConnection = async () => ({ request: () => makeRequest() });
   axios.get = axios.post = async (url) => {
     outsideCalls.push(url);
     if (store.remote) return store.remote;
@@ -515,13 +548,14 @@ test("a changed PlaceID removes the old business's Google photos", async () => {
 test('an admin edit that only sends back live photos leaves them alone', async () => {
   const echo = (id, source) => ({ photoUrl: `https://glowra-search-api.onrender.com/api/photos/proxy/${id}?size=large`, source });
   const photos = [echo(1, 'google'), echo(2, 'google'), echo(3, 'user'), { ...echo(3), photoURL: '/api/photos/clinic/5' }];
+  const logo = { photoUrl: 'https://x.example/logo.png', source: 'existing' };
   for (const [token, extra] of [[adminToken, { photoUrl: googlePhoto.PhotoURL, source: 'google' }], [null, { photoUrl: 'https://x.example/n.jpg' }]]) {
-    const before = store.draftPhotos.length;
-    const body = submission([...photos, extra], { flow: 'add_to_existing', existingClinicId: 5 });
+    store.draftPhotos = [];
+    const body = submission([...photos, logo, extra], { flow: 'add_to_existing', existingClinicId: 5 });
     const res = await call('POST', '/api/clinic-management/submissions', body, token);
     assert.equal(res.status, 201);
-    assert.equal(res.json.droppedPhotos, 4);
-    assert.equal(store.draftPhotos.length, before + 1, 'the new photo is kept');
+    assert.equal(res.json.droppedPhotos, 2, 'the logo and the link that names no photo');
+    assert.deepEqual(store.draftPhotos.map((d) => d.Source), ['live', 'live', 'live', extra.source || 'user']);
   }
 
   store.photos = [site, google, upload];
@@ -532,10 +566,70 @@ test('an admin edit that only sends back live photos leaves them alone', async (
   assert.deepEqual(store.photos, [site, google, upload]);
   assert.deepEqual(outsideCalls, []);
 
-  // Drafts saved before this change can still hold such links.
-  const stale = { Source: 'google', PhotoURL: photos[0].photoUrl };
-  assert.deepEqual(await approveEdit([site, google, upload], 'google', { photos: [stale] }), [1, 2, 3]);
+  // Drafts saved before this change hold the same links, labelled google.
+  const stale = [1, 2, 3].map((id) => ({ Source: 'google', PhotoURL: echo(id).photoUrl }));
+  assert.deepEqual(await approveEdit([site, google, upload], 'google', { photos: stale }), [1, 2, 3]);
   assert.equal(store.photos.length, 3);
+});
+
+test('an edit keeps the live photos it lists and removes the ones it leaves out', async () => {
+  const uploads = [3, 4, 5].map((PhotoID) => ({ ...upload, PhotoID }));
+  const live = (...ids) => ids.map((id) => ({ Source: 'live', PhotoURL: `https://api.test/api/photos/proxy/${id}?size=large` }));
+  const elsewhere = { ...upload, PhotoID: 9, ClinicID: 6 };
+
+  for (const photoSource of ['user', 'both']) {
+    const added = await approveEdit([google, ...uploads], photoSource, { photos: [...live(2, 3, 4, 5), userPhoto] });
+    assert.deepEqual(added, [2, 3, 4, 5], `add one, ${photoSource}`);
+    assert.equal(store.photos.length, 5);
+    assert.equal(store.photos.at(-1).PhotoURL, userPhoto.PhotoURL);
+  }
+  for (const photoSource of ['user', 'both', 'google']) {
+    assert.deepEqual(await approveEdit([google, ...uploads], photoSource, { photos: live(2, 3, 5) }), [2, 3, 5], `remove one, ${photoSource}`);
+    assert.deepEqual(await approveEdit([site, ...uploads], photoSource, { photos: live(3) }), [1, 3], 'the website photo leaves by takedown only');
+  }
+  assert.deepEqual(outsideCalls, []);
+
+  // An ID from another clinic keeps nothing here and changes nothing there.
+  assert.deepEqual(await approveEdit([...uploads, elsewhere], 'user', { photos: live(3, 9) }), [3, 9]);
+  assert.deepEqual(await approveEdit([...uploads, elsewhere], 'user', { photos: live(9) }), [3, 4, 5, 9]);
+
+  // Fresh Google photos replace the listed ones; another business's never stay.
+  assert.deepEqual(await approveEdit([google, upload], 'both', { photos: [...live(2, 3), googlePhoto] }), [3]);
+  assert.deepEqual(await approveEdit([google, upload], 'google', { photos: live(2, 3), placeId: 'place-b' }), [3]);
+});
+
+test('a draft can be approved only once', async () => {
+  const draftId = addDraft();
+  await attach(draftId);
+  // Both at the same time: the second waits for the first, then is refused.
+  const both = await Promise.all([approve(draftId), approve(draftId)]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
+  const again = await approve(draftId);
+  assert.equal(again.status, 409);
+  assert.equal(again.json.code, 'draft_closed');
+  assert.equal(store.photos.length, 1);
+  assert.equal(store.places.length, 1, 'one clinic');
+
+  assert.equal((await approve(addDraft({ Status: 'rejected' }))).status, 409);
+  const edit = addDraft({ DuplicateClinicID: 5 });
+  assert.equal((await approve(edit)).json.status, 'merged');
+  assert.equal((await approve(edit)).status, 409);
+});
+
+test('a failed approval leaves the draft approvable', async () => {
+  for (const over of [{}, { DuplicateClinicID: 5 }]) {
+    const draftId = addDraft(over);
+    await attach(draftId);
+    const photosBefore = store.photos.length;
+    for (const failOn of [/INSERT INTO ClinicPhotos/, /UPDATE ClinicDrafts/]) {
+      store.failOn = failOn;
+      assert.equal((await approve(draftId)).status, 500);
+      assert.equal(store.drafts.at(-1).Status, 'pending_review');
+      assert.equal(store.photos.length, photosBefore);
+    }
+    store.failOn = null;
+    assert.equal((await approve(draftId)).status, 200);
+  }
 });
 
 test('before the migration: attaching says so, and approval works as before', async () => {

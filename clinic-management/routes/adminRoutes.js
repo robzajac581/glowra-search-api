@@ -533,7 +533,7 @@ router.get('/drafts/:draftId', adminOnly, async (req, res) => {
     // Calculate default photo source based on user photos count
     // Note: draft.photos is now normalized to camelCase
     const hasSitePhoto = (draft.photos || []).some(isSiteDraftPhoto);
-    const userPhotoCount = draft.photos ? draft.photos.filter(p => p.source !== 'google').length : 0;
+    const userPhotoCount = draft.photos ? draft.photos.filter(p => !['google', 'live'].includes(p.source)).length : 0;
     let defaultPhotoSource = 'google';
     // A clinic with its own website photo needs no Google photos (GLO-158).
     if (userPhotoCount >= 3 || hasSitePhoto) {
@@ -654,6 +654,8 @@ router.put('/drafts/:draftId', adminOnly, async (req, res) => {
  *         description: Clinic created/updated
  *       400:
  *         description: Validation error
+ *       409:
+ *         description: The draft was already approved, merged or rejected (draft_closed), or its photo was taken down (photo_blocked)
  */
 router.post('/drafts/:draftId/approve', adminOnly, async (req, res) => {
   try {

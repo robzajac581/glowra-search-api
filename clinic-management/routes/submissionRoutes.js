@@ -151,7 +151,7 @@ function isAdminRequest(req) {
  *                   nullable: true
  *                 droppedPhotos:
  *                   type: integer
- *                   description: Photos left out because they claim a source this caller may not use, or are already live
+ *                   description: Photos left out because they claim a source this caller may not use. Links to photos already live are not counted; they mark photos to keep
  *       400:
  *         description: Validation error
  *         content:

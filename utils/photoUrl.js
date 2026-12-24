@@ -253,6 +253,13 @@ function isPhotoProxyUrl(value) {
   }
 }
 
+/** The PhotoID in a link to our own photo proxy, or null. */
+function proxiedPhotoId(value) {
+  if (!isPhotoProxyUrl(value)) return null;
+  const match = new URL(value.trim(), 'https://relative.invalid').pathname.match(/\/proxy\/(\d{1,9})\/?$/i);
+  return match ? Number(match[1]) : null;
+}
+
 /**
  * Decide what a client should be told to fetch for a clinic's primary photo.
  *
@@ -317,5 +324,6 @@ module.exports = {
   isDirectlyServablePhotoUrl,
   photoProxyUrl,
   isPhotoProxyUrl,
+  proxiedPhotoId,
   resolvePrimaryPhotoUrl
 };

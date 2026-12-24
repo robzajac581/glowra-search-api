@@ -10,7 +10,7 @@ const { validateSubmission, calculateAveragePrice } = require('../utils/schemaVa
 const { normalizeCategory } = require('../../utils/categoryNormalizer');
 const { normalizePriceUnitForStorage } = require('../../utils/priceUnitNormalizer');
 const { canonicalStateForStorage } = require('../../utils/addressUtils');
-const { isPhotoProxyUrl } = require('../../utils/photoUrl');
+const { isPhotoProxyUrl, proxiedPhotoId } = require('../../utils/photoUrl');
 const {
   normalizePromotionalFlagForStorage,
   readPromotionalFlagField
@@ -27,14 +27,23 @@ const {
  * left out: the wizard and the admin editor echo a clinic's existing Google
  * photos here, and calling those the owner's would be false. A signed-in admin
  * may also send Google photos. Website photos never come this way; see
- * sitePhotoService. Nobody may send back a link to our own photo route: that is
- * a photo we already show, not a new one. (GLO-158)
+ * sitePhotoService.
+ *
+ * A link to our own photo proxy is a photo we already show, not a new one,
+ * whatever source it claims. It is recorded as 'live': approval never publishes
+ * it, only keeps that photo on the clinic. (GLO-158)
  */
 function submittedPhotos(photos, { isAdmin = false } = {}) {
   return (photos || [])
-    .map((photo) => ({ ...photo, source: [undefined, null, '', 'owner'].includes(photo.source) ? 'user' : photo.source }))
-    .filter((photo) => photo.source === 'user' || (isAdmin && photo.source === 'google'))
-    .filter((photo) => !isPhotoProxyUrl(photo.photoURL) && !isPhotoProxyUrl(photo.photoUrl));
+    .map((photo) => {
+      const url = photo.photoURL || photo.photoUrl;
+      if (proxiedPhotoId(url) !== null) return { photoType: photo.photoType, photoUrl: url, source: 'live' };
+      return { ...photo, source: [undefined, null, '', 'owner'].includes(photo.source) ? 'user' : photo.source };
+    })
+    .filter((photo) => photo.source === 'live'
+      ? proxiedPhotoId(photo.photoUrl) !== null
+      : !isPhotoProxyUrl(photo.photoURL || photo.photoUrl)
+        && (photo.source === 'user' || (isAdmin && photo.source === 'google')));
 }
 
 class SubmissionService {
