@@ -8,7 +8,7 @@ Backend API for the Glowra clinic search and rating system.
 - Google Places API integration for clinic ratings, reviews, and photos
 - Gallery photos included in search index (up to 5 photos per clinic)
 - Automatic rating cache with configurable expiration
-- Scheduled rating refresh (monthly per clinic); Google photos refreshed only when they break
+- Google ratings refreshed when a clinic is viewed (at most monthly); Google photos refreshed only when they break
 - Admin endpoints for manual rating and photo updates
 - Photo proxy with server-side caching to prevent rate limiting
 
@@ -136,7 +136,7 @@ See `clinic-management/README.md` for complete details.
 GET /api/clinics/:clinicId
 ```
 
-Returns clinic details including cached Google ratings and reviews from the database. This endpoint never calls the Google Places API directly - data is kept fresh by the scheduled job that runs daily at 2 AM.
+Returns clinic details including cached Google ratings and reviews from the database. The response never waits on Google. If the stored rating is more than 30 days old or missing, a background refresh may be queued after the response is sent (see *Rating Refresh on View*).
 
 **Response:**
 ```json
@@ -339,18 +339,20 @@ GET /api/procedures/search-index
 
 Returns all procedures in a flat structure. *Note: Use `/api/clinics/search-index` for new implementations.*
 
-## Scheduled Jobs
+## Google Places Data Refresh
 
-The application runs automated jobs to keep Google Places data fresh.
+No scheduled job calls Google.
 
-### Rating Refresh Job
+### Rating Refresh on View
 
-Runs **daily at 2:00 AM** to refresh ratings and reviews for all clinics.
+`GET /api/clinics/:clinicId` asks `utils/ratingRefreshOnView.js` to refresh the clinic's rating
+and review count (one Place Details call) after sending the response (GLO-145).
 
-- **Schedule:** Daily at 2:00 AM (configurable timezone)
-- **Concurrency:** Processes 10 clinics at a time with 500ms delay between batches
-- **Rate Limiting:** Built-in to avoid Google API quota issues
-- **Error Handling:** Continues processing even if individual clinics fail
+- **When:** the rating is more than 30 days old or missing, and the clinic has a PlaceID.
+- **Limits:** once per clinic per 30 days, whatever the outcome; at most
+  `RATING_REFRESH_ON_VIEW_DAILY_CAP` (default 100, 0 disables) calls per rolling 24h; never for
+  bots, crawlers or scripts; never when `DISABLE_SCHEDULED_JOBS=true`.
+- **Stored reviews** are not changed.
 
 ### Photo Refresh Job
 
@@ -373,8 +375,6 @@ node scripts/fetchClinicPhotos.js
 node scripts/fetchClinicPhotos.js --clinic-id=5
 ```
 
-Both jobs log detailed information about each refresh operation and provide a summary at completion.
-
 ## Google Places API Integration
 
 ### Architecture
@@ -382,7 +382,7 @@ Both jobs log detailed information about each refresh operation and provide a su
 The system uses a **cache-first** approach for optimal performance:
 
 1. **User Requests** → Always return cached data from database (fast, no API calls)
-2. **Scheduled Jobs** → Updates ratings daily and photos monthly at 2 AM via Google Places API
+2. **Background refresh** → Ratings on view (at most monthly) and photos on failure, via Google Places API
 3. **Manual Refresh** → Admin endpoints and scripts for on-demand updates when needed
 
 This ensures:
@@ -395,7 +395,7 @@ This ensures:
 - Fetches rating, review count, reviews, and opening hours
 - Automatic retry logic with exponential backoff
 - Rate limiting to prevent quota exhaustion
-- Scheduled daily updates keep data fresh
+- Viewed clinics are refreshed at most monthly
 
 ### API Cost Optimization
 
@@ -425,6 +425,7 @@ This ensures:
 | `PORT` | No | `3001` | Server port |
 | `NODE_ENV` | No | `development` | Environment (development/production) |
 | `API_BASE_URL` | No | Auto-detected from request | Base URL for photo proxy and provider photo URLs. Auto-constructs from incoming request if not set (e.g., `http://localhost:3001` or `https://your-domain.com`). Only override if needed. |
+| `RATING_REFRESH_ON_VIEW_DAILY_CAP` | No | `100` | Max rating refresh calls to Google per 24h; `0` disables |
 | `TZ` | No | `America/New_York` | Timezone for scheduled jobs |
 | `CLINIC_MANAGEMENT_API_KEY` | Yes* | - | API key for clinic management endpoints (*required for clinic management features) |
 
@@ -454,7 +455,7 @@ glowra-search-api/
 ├── utils/
 │   └── googlePlaces.js         # Google Places API integration
 ├── jobs/
-│   └── scheduledRefresh.js     # Scheduled rating & photo refresh jobs
+│   └── scheduledRefresh.js     # Deleted-clinic cleanup; manual photo refresh
 ├── services/
 │   └── clinicSearchService.js  # Clinic search service
 └── docs/

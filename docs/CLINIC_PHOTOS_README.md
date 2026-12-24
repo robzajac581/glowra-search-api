@@ -207,9 +207,9 @@ node scripts/fetchClinicPhotos.js --clinic-id=5
 ```
 
 **Frequency Guide:**
-- ✅ Ratings: Daily (you already do this)
+- ✅ Ratings: refreshed when a clinic is viewed, not scheduled (see GOOGLE_PLACES_COSTS.md)
 - ✅ Photos: Weekly or monthly (photos rarely change)
-- ✅ Reviews: Daily (you already do this)
+- ✅ Reviews: not refreshed automatically
 
 ### Add to Existing Cron Job (Optional)
 

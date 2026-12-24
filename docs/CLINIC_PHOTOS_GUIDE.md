@@ -410,7 +410,7 @@ node scripts/fetchClinicPhotos.js --clinic-id=5
 
 ### Recommended Frequency
 
-- **Ratings**: Daily (as you already do)
+- **Ratings**: refreshed when a clinic is viewed, not scheduled (see GOOGLE_PLACES_COSTS.md)
 - **Photos**: Weekly or Monthly
 - **Reason**: Photos don't change as frequently as ratings
 

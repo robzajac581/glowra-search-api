@@ -7,7 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { sql, db } = require('./db');
 const { batchFetchPlaceDetails } = require('./utils/googlePlaces');
-const { initRatingRefreshJob, refreshAllClinicPhotos } = require('./jobs/scheduledRefresh');
+const { initScheduledJobs, refreshAllClinicPhotos } = require('./jobs/scheduledRefresh');
 const clinicManagementRouter = require('./clinic-management');
 const { checkApiKeyConfig, apiKeyAuth } = require('./clinic-management/middleware/auth');
 const { calculateDistance, geocodeLocation, parseLocationInput, isLikelyGeographicLocationString, findMetroArea, stateMatches } = require('./utils/locationUtils');
@@ -89,6 +89,21 @@ function requestPhotoRefreshIfBroken(clinicId, fetchError) {
   if (clinicId == null || !isBrokenReferenceError(fetchError)) return;
   photoRefreshOnFailure().request(clinicId)
     .then((outcome) => console.log(`[GLO-144] broken photo reference for clinic ${clinicId}: ${outcome}`))
+    .catch(() => {});
+}
+
+// GLO-145: Google ratings are refreshed only when a clinic is viewed.
+const { ratingRefreshOnView } = require('./utils/ratingRefreshOnView');
+
+/**
+ * Queue a background rating refresh for a viewed clinic. Call after the response
+ * is sent: fire and forget, never throws. Freshness, bots, the 30-day cooldown
+ * and the daily cap are all enforced by the refresher.
+ */
+function requestRatingRefresh(clinic, req) {
+  if (req.method !== 'GET') return; // Express also routes HEAD here
+  ratingRefreshOnView()
+    .request(clinic, { userAgent: req.get('user-agent') })
     .catch(() => {});
 }
 
@@ -1956,8 +1971,9 @@ app.get('/api/clinics/nearby-top-rated', async (req, res) => {
  *   - include: Comma-separated list of related data to include
  *              Options: 'providers', 'procedures', or 'providers,procedures'
  * 
- * Note: This endpoint only reads from the database cache and never calls Google Places API
- * The scheduled job (runs daily at 2 AM) keeps the rating data fresh
+ * Note: The response is read from the database only and never waits on Google.
+ * A rating older than 30 days (or missing) is refreshed in the background after
+ * the response is sent; see utils/ratingRefreshOnView.js (billable, capped).
  */
 /**
  * Indexable clinics for static prerendering (GLO-98)
@@ -2226,6 +2242,7 @@ app.get('/api/clinics/:clinicId', async (req, res) => {
     }
 
     res.json(response);
+    requestRatingRefresh(clinic, req); // never awaited
   } catch (error) {
     console.error('Error in /api/clinics/:clinicId:', error);
     res.status(500).json({ error: 'Internal server error' });
@@ -2508,6 +2525,7 @@ app.get('/api/health/photo-status', async (req, res) => {
       daysSinceRefresh: daysSinceUpdate !== null ? Math.round(daysSinceUpdate * 10) / 10 : null,
       googlePhotoBudget: photoBudget.stats(),
       photoRefreshOnFailure: photoRefreshOnFailure().stats(),
+      ratingRefreshOnView: ratingRefreshOnView().stats(),
       message: 'Google photos refresh per clinic only when a reference breaks (GLO-144)'
     });
   } catch (error) {
@@ -2709,16 +2727,16 @@ app.use((err, req, res, next) => {
 
 // Initialize scheduled jobs.
 //
-// Guarded because these jobs call Google Places (the nightly rating refresh)
-// and delete old clinics. The startup check no longer triggers a full photo
-// refresh (GLO-144), but a local process against the production database should
-// still run no jobs. DISABLE_SCHEDULED_JOBS=true also turns off the photo
-// proxy's refresh-on-failure (utils/photoRefreshOnFailure.js).
+// Guarded because these jobs delete old clinics, so a local process against the
+// production database should run none. DISABLE_SCHEDULED_JOBS=true also turns
+// off the Google calls made while serving: the photo proxy's refresh-on-failure
+// (utils/photoRefreshOnFailure.js) and the rating refresh on view
+// (utils/ratingRefreshOnView.js).
 // Set DISABLE_SCHEDULED_JOBS=true in a local .env; Render leaves it unset.
 if (String(process.env.DISABLE_SCHEDULED_JOBS).toLowerCase() === 'true') {
-  console.log('Scheduled jobs disabled via DISABLE_SCHEDULED_JOBS — no rating/photo refresh will run.');
+  console.log('Scheduled jobs disabled via DISABLE_SCHEDULED_JOBS — no rating/photo refresh or cleanup will run.');
 } else try {
-  initRatingRefreshJob();
+  initScheduledJobs();
 } catch (error) {
   console.error('Failed to initialize scheduled jobs:', error);
   // Continue without scheduled jobs rather than crashing
@@ -2751,6 +2769,12 @@ Promise.race([
   if (!refresher.stats().disabled) {
     refresher.hydrate().then((n) =>
       console.log(`[GLO-144] photo refresh on failure: ${n}/${refresher.stats().dailyCap} used in last 24h`));
+  }
+  // GLO-145: same for the rating refresh on view.
+  const ratings = ratingRefreshOnView();
+  if (!ratings.stats().disabled) {
+    ratings.hydrate().then((n) =>
+      console.log(`[GLO-145] rating refresh on view: ${n}/${ratings.stats().dailyCap} used in last 24h`));
   }
   app.listen(port, () => {
     console.log(`Server running on port ${port}`);
