@@ -1845,13 +1845,24 @@ app.get('/api/clinics/nearby-top-rated', async (req, res) => {
       LEFT JOIN GooglePlacesData g ON c.ClinicID = g.ClinicID
       LEFT JOIN Locations l ON c.LocationID = l.LocationID
       LEFT JOIN ${primaryPhotoSubquery(hasProvenance)} cp ON c.ClinicID = cp.ClinicID AND cp.RowNum = 1
-      WHERE 
+      LEFT JOIN (
+        SELECT ClinicID, COUNT(*) AS PricedProcedures
+        FROM Procedures
+        WHERE AverageCost > 0
+        GROUP BY ClinicID
+      ) priced ON priced.ClinicID = c.ClinicID
+      WHERE
         c.GoogleRating >= 4.0
         AND c.Latitude IS NOT NULL
         AND c.Longitude IS NOT NULL
         AND (g.Photo IS NOT NULL OR cp.PhotoURL IS NOT NULL)
-      ORDER BY 
-        c.GoogleRating DESC,
+      -- A rating only ranks a clinic with 10+ reviews (the FE's MIN_GOOGLE_REVIEWS,
+      -- below which it hides the rating). The rest follow, by priced procedures;
+      -- every row already has a photo.
+      ORDER BY
+        CASE WHEN c.GoogleReviewCount >= 10 THEN 0 ELSE 1 END,
+        CASE WHEN c.GoogleReviewCount >= 10 THEN c.GoogleRating END DESC,
+        CASE WHEN c.GoogleReviewCount >= 10 THEN NULL ELSE COALESCE(priced.PricedProcedures, 0) END DESC,
         DistanceMiles ASC
     `);
 
