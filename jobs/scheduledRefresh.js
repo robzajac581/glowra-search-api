@@ -3,6 +3,7 @@ const { sql, db } = require('../db');
 const { fetchPlacePhotos } = require('../utils/googlePlaces');
 const { expirePhotoCache } = require('../utils/photoCache');
 const { requireGooglePlacesApiKey } = require('../utils/photoUrl');
+const { unhidePhoto } = require('../utils/hiddenPhotos');
 const { tableHasPhotoProvenance, provenanceSql, googleProvenance } = require('../utils/photoProvenance');
 const clinicDeletionService = require('../clinic-management/services/clinicDeletionService');
 
@@ -101,9 +102,24 @@ const OWN_PHOTO_SQL = `PhotoReference LIKE 'user-upload%'`;
  * Preserves user-uploaded photos and updates Google rows in place so PhotoIDs
  * stay stable across refreshes.
  *
+ * A call for a clinic already being refreshed joins that run, so a manual and a
+ * refresh-on-failure at the same moment cannot insert duplicate rows. (GLO-154)
+ *
  * @returns {Promise<{photos: number}>}
  */
-async function refreshClinicPhotos(pool, clinic) {
+function refreshClinicPhotos(pool, clinic) {
+  let running = refreshesInProgress.get(clinic.ClinicID);
+  if (!running) {
+    running = replaceGooglePhotos(pool, clinic)
+      .finally(() => refreshesInProgress.delete(clinic.ClinicID));
+    refreshesInProgress.set(clinic.ClinicID, running);
+  }
+  return running;
+}
+
+const refreshesInProgress = new Map(); // ClinicID -> Promise
+
+async function replaceGooglePhotos(pool, clinic) {
   const photos = await fetchPlacePhotos(clinic.PlaceID);
 
   // Existing Google photo rows, in display order. These are updated in
@@ -183,6 +199,7 @@ async function refreshClinicPhotos(pool, clinic) {
       // delete) so it is refetched but remains usable as a fallback.
       if (existingPhoto.PhotoReference !== photo.reference) {
         await expirePhotoCache(existingPhoto.PhotoID);
+        unhidePhoto(existingPhoto.PhotoID);
       }
     } else {
       const request = pool.request();

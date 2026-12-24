@@ -17,13 +17,16 @@
  *      reloads the count of clinics refreshed in the last 24h at boot, so a
  *      deploy does not reset it.
  *   3. Never for a clinic with any photo of its own (user upload today;
- *      website photos once GLO-80/83 land): see OWN_PHOTO_SQL.
+ *      website photos once GLO-80/83 land): see OWN_PHOTO_SQL. Its failed
+ *      Google photos are hidden from responses instead (utils/hiddenPhotos.js).
  *   4. Never with DISABLE_SCHEDULED_JOBS=true, so a local run against the
  *      production database makes no Google calls and writes no photo rows.
  *
  * A failed Google call never deletes stored photos (refreshClinicPhotos
  * throws before touching any row; GLO-74).
  */
+
+const { hidePhoto: hidePhotoFromResponses } = require('./hiddenPhotos');
 
 const DEFAULT_DAILY_CAP = 50;
 const COOLDOWN_DAYS = 7;
@@ -55,6 +58,7 @@ function parseDailyCap(raw) {
  *        { ClinicID, ClinicName, PlaceID, HasOwnPhotos, LastGooglePhotoUpdate } | null
  * @param {(clinic) => Promise<{photos:number}>} deps.refreshClinic  one Details call
  * @param {() => Promise<number>} [deps.loadRecentRefreshCount]  clinics refreshed in last 24h
+ * @param {(photoId) => void} [deps.hidePhoto]  stop serving a failed photo
  */
 function createPhotoRefreshOnFailure({
   dailyCap,
@@ -62,11 +66,13 @@ function createPhotoRefreshOnFailure({
   loadClinic,
   refreshClinic,
   loadRecentRefreshCount = async () => 0,
+  hidePhoto = hidePhotoFromResponses,
   cooldownMs = COOLDOWN_DAYS * DAY_MS,
   now = Date.now,
   log = console
 }) {
-  const lastAttemptAt = new Map(); // clinicId -> ms
+  const lastAttemptAt = new Map(); // clinicId -> ms a refresh started
+  const inFlight = new Map(); // clinicId -> Set of PhotoIDs that failed
   let refreshTimes = []; // ascending, inside the last 24h
 
   function pruneWindow() {
@@ -78,10 +84,13 @@ function createPhotoRefreshOnFailure({
     /**
      * Ask for a clinic's Google photos to be refreshed because one failed.
      * Never throws; resolves to the outcome, for logs and tests:
-     * 'disabled' | 'cooldown' | 'cap' | 'not-found' | 'no-place-id' |
-     * 'own-photos' | 'refreshed' | 'failed'
+     * 'disabled' | 'cooldown' | 'in-progress' | 'cap' | 'not-found' |
+     * 'no-place-id' | 'own-photos' | 'refreshed' | 'failed'
+     *
+     * `photoId` is the photo that failed and has no cached copy to show. It is
+     * hidden if the clinic turns out to have photos of its own.
      */
-    async request(clinicId) {
+    async request(clinicId, { photoId } = {}) {
       const id = Number(clinicId);
       if (disabled || dailyCap === 0) return 'disabled';
       if (!Number.isInteger(id)) return 'not-found';
@@ -89,26 +98,37 @@ function createPhotoRefreshOnFailure({
       const last = lastAttemptAt.get(id);
       if (last !== undefined && now() - last < cooldownMs) return 'cooldown';
 
-      pruneWindow();
-      if (refreshTimes.length >= dailyCap) return 'cap';
-
-      // Claim the clinic before any await, so the burst of failing photos one
+      // One lookup per clinic at a time, so the burst of failing photos one
       // gallery page produces turns into a single attempt.
-      lastAttemptAt.set(id, now());
+      const waiting = inFlight.get(id);
+      if (waiting) {
+        if (photoId !== undefined) waiting.add(photoId);
+        return 'in-progress';
+      }
+      const failedPhotos = new Set(photoId === undefined ? [] : [photoId]);
+      inFlight.set(id, failedPhotos);
 
       try {
         const clinic = await loadClinic(id);
         if (!clinic) return 'not-found';
+        if (clinic.HasOwnPhotos) {
+          failedPhotos.forEach(hidePhoto);
+          return 'own-photos';
+        }
         if (!clinic.PlaceID) return 'no-place-id';
-        if (clinic.HasOwnPhotos) return 'own-photos';
-        if (clinic.LastGooglePhotoUpdate &&
-            now() - new Date(clinic.LastGooglePhotoUpdate).getTime() < cooldownMs) {
-          return 'cooldown';
+        if (clinic.LastGooglePhotoUpdate) {
+          const updatedAt = new Date(clinic.LastGooglePhotoUpdate).getTime();
+          if (now() - updatedAt < cooldownMs) {
+            lastAttemptAt.set(id, updatedAt);
+            return 'cooldown';
+          }
         }
 
         pruneWindow();
         if (refreshTimes.length >= dailyCap) return 'cap';
+        // The cooldown starts only now that a Google call is going to be made.
         refreshTimes.push(now());
+        lastAttemptAt.set(id, now());
 
         const { photos } = await refreshClinic(clinic);
         log.log(`[GLO-144] refreshed Google photos for clinic ${id} after a broken reference (${photos} photos)`);
@@ -116,6 +136,8 @@ function createPhotoRefreshOnFailure({
       } catch (error) {
         log.warn(`[GLO-144] photo refresh for clinic ${id} failed: ${error.message}`);
         return 'failed';
+      } finally {
+        inFlight.delete(id);
       }
     },
 
@@ -124,7 +146,8 @@ function createPhotoRefreshOnFailure({
       try {
         const count = Math.min(Number(await loadRecentRefreshCount()) || 0, dailyCap);
         const t = now();
-        refreshTimes = Array(count).fill(t).concat(refreshTimes);
+        // Appended: the window is pruned from the front, so it stays ascending.
+        refreshTimes = refreshTimes.concat(Array(count).fill(t));
         return count;
       } catch (error) {
         log.warn(`[GLO-144] could not load recent photo refresh count, starting from 0: ${error.message}`);

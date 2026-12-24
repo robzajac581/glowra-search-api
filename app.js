@@ -78,6 +78,7 @@ const { PHOTO_CACHE_DIR, PHOTO_CACHE_DURATION, cacheKeyForPhoto } = require('./u
 const { photoBudget } = require('./utils/googlePhotoBudget');
 // GLO-144: Google photo references are refreshed only when one breaks.
 const { photoRefreshOnFailure, isBrokenReferenceError } = require('./utils/photoRefreshOnFailure');
+const { isPhotoHidden, visiblePhotoSql } = require('./utils/hiddenPhotos');
 
 /**
  * A Google photo fetch failed. If the reference itself is broken (expired or
@@ -85,9 +86,9 @@ const { photoRefreshOnFailure, isBrokenReferenceError } = require('./utils/photo
  * the refresher enforces the per-clinic cooldown, the daily cap and the
  * own-photos skip, and never throws.
  */
-function requestPhotoRefreshIfBroken(clinicId, fetchError) {
+function requestPhotoRefreshIfBroken(clinicId, fetchError, photoId) {
   if (clinicId == null || !isBrokenReferenceError(fetchError)) return;
-  photoRefreshOnFailure().request(clinicId)
+  photoRefreshOnFailure().request(clinicId, { photoId })
     .then((outcome) => console.log(`[GLO-144] broken photo reference for clinic ${clinicId}: ${outcome}`))
     .catch(() => {});
 }
@@ -441,7 +442,12 @@ app.get('/api/photos/clinic/:clinicId', async (req, res) => {
 
     } catch (fetchError) {
       console.error(`Failed to fetch photo for clinic ${clinicId}:`, fetchError.message);
-      if (isGooglePhoto) requestPhotoRefreshIfBroken(clinic.ClinicID, fetchError);
+      // A photo with a stale cached copy still shows elsewhere, so it is not
+      // reported as hideable.
+      if (isGooglePhoto) {
+        requestPhotoRefreshIfBroken(clinic.ClinicID, fetchError,
+          staleCache ? undefined : clinic.PrimaryPhotoID);
+      }
 
       // Check for specific error types
       if (fetchError.response?.status === 429) {
@@ -648,7 +654,8 @@ app.get('/api/photos/proxy/:photoId', async (req, res) => {
     } catch (fetchError) {
       console.error(`Failed to fetch photo ${photoId}:`, fetchError.message);
       if (isGooglePhotoReference(photo.PhotoReference)) {
-        requestPhotoRefreshIfBroken(photo.ClinicID, fetchError);
+        requestPhotoRefreshIfBroken(photo.ClinicID, fetchError,
+          staleCache ? undefined : photo.PhotoID);
       }
 
       // Live fetch failed but we have an expired cached copy on disk -
@@ -1101,6 +1108,7 @@ app.get('/api/clinics/search-index', async (req, res) => {
     const baseURL = process.env.API_BASE_URL || `${req.protocol}://${req.get('host')}`;
     
     photosResult.recordset.forEach(photo => {
+      if (isPhotoHidden(photo.PhotoID)) return;
       if (!galleryPhotosMap.has(photo.ClinicID)) {
         galleryPhotosMap.set(photo.ClinicID, []);
       }
@@ -2271,7 +2279,7 @@ app.get('/api/clinics/:clinicId/photos', async (req, res) => {
         DisplayOrder,
         LastUpdated
       FROM ClinicPhotos
-      WHERE ClinicID = @clinicId
+      WHERE ClinicID = @clinicId AND ${visiblePhotoSql()}
     `;
     
     query += ` ORDER BY ${primaryPhotoOrderSql(hasProvenance)}`;
@@ -2751,18 +2759,23 @@ require('./clinic-management/middleware/adminAuth').assertJwtSecretConfigured();
 
 // GLO-76: reload the Google photo budget before serving, so a deploy does not
 // reset it. Capped at 10s so a slow database can never block startup.
-Promise.race([
-  photoBudget.hydrate(),
-  new Promise((resolve) => setTimeout(() => resolve(null), 10000))
-]).then((loaded) => {
+// GLO-144/154: the same for today's on-failure refresh count, capped at 3s, so
+// the daily cap is in place before the first photo can fail. Read-only, and
+// skipped when refreshes are disabled.
+const orNullAfter = (promise, ms) => Promise.race([
+  promise,
+  new Promise((resolve) => setTimeout(() => resolve(null), ms))
+]);
+const refresher = photoRefreshOnFailure();
+Promise.all([
+  orNullAfter(photoBudget.hydrate(), 10000),
+  refresher.stats().disabled ? undefined : orNullAfter(refresher.hydrate(), 3000)
+]).then(([loaded, refreshCount]) => {
   if (loaded === null) console.warn('[GLO-76] photo budget reload timed out; starting from 0');
   else console.log(`[GLO-76] photo budget: ${photoBudget.stats().used}/${photoBudget.stats().limit} used in window`);
-  // GLO-144: reload today's on-failure refresh count so a deploy does not
-  // reset the daily cap. Read-only, and skipped when refreshes are disabled.
-  const refresher = photoRefreshOnFailure();
-  if (!refresher.stats().disabled) {
-    refresher.hydrate().then((n) =>
-      console.log(`[GLO-144] photo refresh on failure: ${n}/${refresher.stats().dailyCap} used in last 24h`));
+  if (refreshCount === null) console.warn('[GLO-144] photo refresh count reload timed out; serving without it');
+  else if (refreshCount !== undefined) {
+    console.log(`[GLO-144] photo refresh on failure: ${refreshCount}/${refresher.stats().dailyCap} used in last 24h`);
   }
   // GLO-145: same for the rating refresh on view.
   const ratings = ratingRefreshOnView();
