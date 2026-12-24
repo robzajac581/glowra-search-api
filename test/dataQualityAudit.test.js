@@ -35,14 +35,15 @@ test('reproduces the known production baseline', () => {
   assert.strictEqual(r.totals.passing, 375);
   assert.strictEqual(r.failingClauses.missing_priced_procedures.count, 52);
   assert.strictEqual(r.failingClauses.missing_photo.count, 27);
-  assert.strictEqual(r.failingClauses.missing_google_rating.count, 18);
+  assert.ok(!('missing_google_rating' in r.failingClauses));
 });
 
-test('a clinic passes only when all three clauses hold', () => {
+test('a clinic passes only when both clauses hold', () => {
   assert.strictEqual(buildReport([row()]).totals.passing, 1);
   assert.strictEqual(buildReport([row({ PricedProcedures: 2 })]).totals.passing, 0);
   assert.strictEqual(buildReport([row({ PhotoCount: 0 })]).totals.passing, 0);
-  assert.strictEqual(buildReport([row({ GoogleRating: null })]).totals.passing, 0);
+  // GLO-146: a Google rating is not part of the bar.
+  assert.strictEqual(buildReport([row({ GoogleRating: null })]).totals.passing, 1);
   // Exactly 3 priced procedures and exactly 1 photo is the bar, not above it.
   assert.strictEqual(buildReport([row({ PricedProcedures: 3, PhotoCount: 1 })]).totals.passing, 1);
 });

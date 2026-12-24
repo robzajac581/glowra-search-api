@@ -101,11 +101,22 @@ test('procedures are attached to the right clinic', () => {
   assert.deepStrictEqual(out.map(c => [c.clinicId, c.procedures.length]), [[1, 3], [2, 4]]);
 });
 
+test('a clinic with no Google rating is listed with rating null, not 0', () => {
+  const [c] = buildIndexableClinics(
+    [clinicRow({ GoogleRating: null, GoogleReviewCount: null })],
+    procRows(7, 3),
+    { baseURL: BASE }
+  );
+  assert.strictEqual(c.rating, null);
+  assert.strictEqual(c.reviewCount, 0);
+});
+
 test('SQL enforces the complete-data bar and excludes deleted clinics', () => {
   assert.match(CLINICS_SQL, /HAVING COUNT\(\*\) >= 3/);
   assert.match(CLINICS_SQL, /AverageCost > 0/);
   assert.match(CLINICS_SQL, /photos\.n >= 1/);
-  assert.match(CLINICS_SQL, /GoogleRating IS NOT NULL/);
+  // GLO-146: a Google rating is not part of the bar.
+  assert.doesNotMatch(CLINICS_SQL, /GoogleRating IS NOT NULL/);
   assert.match(CLINICS_SQL, /DeletedClinics/);
   // Read-only.
   for (const q of [CLINICS_SQL, proceduresSql('p.PriceUnit', 'p.IsPromotional')]) {

@@ -5,7 +5,8 @@
  * The complete-data bar (same definition as scripts/auditDataQuality.js):
  *   - at least 3 priced procedures (AverageCost > 0)
  *   - at least 1 row in ClinicPhotos
- *   - a Google rating (Clinics.GoogleRating IS NOT NULL)
+ * A Google rating is not required (GLO-146); a clinic without one is returned
+ * with rating: null.
  * Soft-deleted clinics (present in DeletedClinics) are excluded.
  *
  * DB only. Reads cached columns; never calls Google. The photo URL is built
@@ -81,8 +82,7 @@ function clinicsSql(hasProvenance) {
   LEFT JOIN GooglePlacesData g ON g.ClinicID = c.ClinicID
   LEFT JOIN Locations l ON l.LocationID = c.LocationID
   LEFT JOIN ${primaryPhotoSubquery(hasProvenance)} cp ON cp.ClinicID = c.ClinicID AND cp.RowNum = 1
-  WHERE c.GoogleRating IS NOT NULL
-    AND NOT EXISTS (
+  WHERE NOT EXISTS (
       SELECT 1 FROM DeletedClinics dc WHERE dc.OriginalClinicID = c.ClinicID
     )
   ORDER BY c.ClinicID`;
