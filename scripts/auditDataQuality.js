@@ -6,12 +6,12 @@
  * known structural data defects kept as their OWN lines.
  *
  * ---------------------------------------------------------------------------
- * THE PUBLISHING BAR (as of 2026-10-05)
+ * THE PUBLISHING BAR (as of 2026-12-24)
  * ---------------------------------------------------------------------------
  *   - at least 3 procedures with a price
  *   - at least 1 photo
- *   - a Google rating
- * The provider clause was dropped on 2026-10-05 and is deliberately not here.
+ * The provider clause was dropped on 2026-10-05 and the Google rating clause on
+ * 2026-12-24 (GLO-146); both are deliberately not here.
  *
  * ---------------------------------------------------------------------------
  * DEFECTS ARE NOT FOLDED INTO CLAUSE COUNTS
@@ -91,7 +91,6 @@ const QUERY = `
     c.State,
     c.PostalCode,
     c.PlaceID,
-    c.GoogleRating,
     c.Latitude,
     c.Longitude,
     ISNULL(priced.n, 0) AS PricedProcedures,
@@ -138,8 +137,7 @@ function redactSecrets(rows) {
 function buildReport(rows) {
   const clauses = {
     missing_priced_procedures: [],
-    missing_photo: [],
-    missing_google_rating: []
+    missing_photo: []
   };
 
   const defects = {
@@ -169,13 +167,11 @@ function buildReport(rows) {
     const id = row.ClinicID;
     const priced = Number(row.PricedProcedures) || 0;
     const photoCount = Number(row.PhotoCount) || 0;
-    const hasRating = row.GoogleRating !== null && row.GoogleRating !== undefined;
 
     if (priced < MIN_PRICED_PROCEDURES) clauses.missing_priced_procedures.push(id);
     if (photoCount < MIN_PHOTOS) clauses.missing_photo.push(id);
-    if (!hasRating) clauses.missing_google_rating.push(id);
 
-    if (priced >= MIN_PRICED_PROCEDURES && photoCount >= MIN_PHOTOS && hasRating) passing += 1;
+    if (priced >= MIN_PRICED_PROCEDURES && photoCount >= MIN_PHOTOS) passing += 1;
 
     // --- defects, reported independently of the clause counts ---
 
@@ -226,8 +222,8 @@ function buildReport(rows) {
     bar: {
       minPricedProcedures: MIN_PRICED_PROCEDURES,
       minPhotos: MIN_PHOTOS,
-      requiresGoogleRating: true,
-      note: 'Provider clause dropped 2026-10-05.'
+      requiresGoogleRating: false,
+      note: 'Provider clause dropped 2026-10-05; Google rating clause dropped 2026-12-24.'
     },
     totals: {
       clinics: rows.length,
