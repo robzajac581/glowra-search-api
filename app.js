@@ -1971,8 +1971,9 @@ app.get('/api/clinics/nearby-top-rated', async (req, res) => {
  *   - include: Comma-separated list of related data to include
  *              Options: 'providers', 'procedures', or 'providers,procedures'
  * 
- * Note: This endpoint only reads from the database cache and never calls Google Places API
- * The scheduled job (runs daily at 2 AM) keeps the rating data fresh
+ * Note: The response is read from the database only and never waits on Google.
+ * A rating older than 30 days (or missing) is refreshed in the background after
+ * the response is sent; see utils/ratingRefreshOnView.js (billable, capped).
  */
 /**
  * Indexable clinics for static prerendering (GLO-98)

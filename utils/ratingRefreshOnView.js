@@ -126,7 +126,10 @@ function createRatingRefreshOnView({
           releaseSlot();
           return 'not-found';
         }
-        if (isRecent(stored.LastRatingAttempt) || isRecent(stored.LastRatingUpdate)) {
+        const recent = [stored.LastRatingAttempt, stored.LastRatingUpdate].filter(isRecent);
+        if (recent.length) {
+          // The cooldown runs from the stored attempt, not from this view
+          lastAttemptAt.set(id, Math.max(...recent.map((d) => new Date(d).getTime())));
           releaseSlot();
           return 'cooldown';
         }

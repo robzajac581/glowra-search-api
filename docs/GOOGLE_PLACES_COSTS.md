@@ -45,7 +45,7 @@ made before 2026-11-12 that photos were the main cost were wrong.
 
 | Layer | Control | Where |
 |---|---|---|
-| Code | **No scheduled rating refresh** (GLO-145). A clinic's rating is refreshed only when someone views it (`GET /api/clinics/:clinicId`, after the response is sent) and `LastRatingUpdate` is >30 days old or missing: one Details + Atmosphere call, no retries, **once per clinic per 30 days** whatever the outcome, **max 100 per rolling 24h** (`RATING_REFRESH_ON_VIEW_DAILY_CAP`), never for bots, crawlers or scripts (by user agent), never with `DISABLE_SCHEDULED_JOBS=true`. Live counters: `ratingRefreshOnView` in `/api/health/photo-status`. | `utils/ratingRefreshOnView.js` |
+| Code | **No scheduled rating refresh** (GLO-145). A clinic's rating is refreshed only when someone views it (`GET /api/clinics/:clinicId`, after the response is sent) and `LastRatingUpdate` is >30 days old or missing: one Details + Atmosphere call, no retries, **once per clinic per 30 days** whatever the outcome, **max 100 per rolling 24h** (both have limits across restarts, see below) (`RATING_REFRESH_ON_VIEW_DAILY_CAP`), never for bots, crawlers or scripts (by user agent), never with `DISABLE_SCHEDULED_JOBS=true`. Live counters: `ratingRefreshOnView` in `/api/health/photo-status`. | `utils/ratingRefreshOnView.js` |
 | Code | **No scheduled photo refresh** (GLO-144). The weekly refresh of every clinic (~450 Details calls each Sunday, ~75% of ongoing cost) and the startup "photo refresh overdue" full pass are gone. When the photo proxy gets a 400/404/410 from Google for a stored reference, it refreshes **that clinic only**: once per clinic per 7 days, **max 50 clinics per rolling 24h** (`PHOTO_REFRESH_ON_FAILURE_DAILY_CAP`, reloaded at boot), never for clinics with photos of their own (user uploads), never with `DISABLE_SCHEDULED_JOBS=true`. Live counters: `photoRefreshOnFailure` in `/api/health/photo-status`. | `utils/photoRefreshOnFailure.js`, `jobs/scheduledRefresh.js` |
 | Code | Photo proxy stops calling Google after **500 fetches per rolling 24h** (`GOOGLE_PHOTO_FETCH_LIMIT`), serving stale cache or a 503 placeholder. The count is persisted hourly in `dbo.GooglePhotoFetchBuckets`, so deploys don't reset it. | `utils/googlePhotoBudget.js`, `utils/googlePhotoBudgetStore.js` |
 | Google | **Daily quota: 600 requests/day** on legacy Places (`billable_default`, `1/d/{project}`). Was unlimited, then 1,200. Over it, Google returns errors and the site degrades. Sundays used to land near it (593 on 2026-12-13) because of the weekly photo refresh; that refresh is gone (GLO-144), so a worst day is now 100 ratings + 50 photo refreshes + 500 photo fetches, which is over the quota only if both caps and the photo budget all max out together. | Consumer quota override on the project (set via Cloud Quotas) |
@@ -68,10 +68,12 @@ and Vertex AI. The daily quota is the hard stop.
 - Up to 500 photo fetches a day, usually far fewer.
 - Details calls a month should now sit well under the 5,000 free allowance.
 
-**Across restarts:** the 30-day cooldown for a clinic Google has *no rating* for
-(or whose call failed) is only kept in memory until
-`migrations/addClinicsLastRatingAttempt.sql` is run. Until then each deploy
-allows one more try per such clinic, still within the daily cap.
+**Across restarts:** until `migrations/addClinicsLastRatingAttempt.sql` is run,
+a clinic Google has *no rating* for (or whose call failed) is remembered in
+memory only, and the daily count reloaded at boot includes successful refreshes
+only. So each deploy allows one more try per such clinic, and those earlier
+calls no longer count toward the 100/day cap. The hard stop is then the Google
+quota (600/day). With the column, both the cooldown and the count persist.
 
 ## Known risks and traps
 

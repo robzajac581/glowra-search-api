@@ -136,6 +136,16 @@ describe('rating refresh on view', () => {
     assert.equal(refresher.stats().usedLast24h, 0, 'no call, so no cap slot used');
   });
 
+  test('a stored attempt starts the 30 days, not the view that found it', async () => {
+    const { state, view } = setup({
+      stored: { 1: { LastRatingAttempt: new Date(START - 29 * DAY) } }
+    });
+    assert.equal(await view(clinic(1)), 'cooldown');
+    state.time += 2 * DAY; // 31 days after the stored attempt
+    assert.equal(await view(clinic(1)), 'refreshed');
+    assert.deepEqual(state.fetched, ['place-1']);
+  });
+
   test('if the attempt cannot be recorded, Google is not called', async () => {
     const { state, view, refresher } = setup({ markAttempt: async () => { throw new Error('db down'); } });
     assert.equal(await view(clinic(1)), 'failed');
