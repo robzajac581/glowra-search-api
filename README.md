@@ -8,7 +8,7 @@ Backend API for the Glowra clinic search and rating system.
 - Google Places API integration for clinic ratings, reviews, and photos
 - Gallery photos included in search index (up to 5 photos per clinic)
 - Automatic rating cache with configurable expiration
-- Scheduled daily rating refresh and weekly photo refresh
+- Scheduled rating refresh (monthly per clinic); Google photos refreshed only when they break
 - Admin endpoints for manual rating and photo updates
 - Photo proxy with server-side caching to prevent rate limiting
 
@@ -232,7 +232,9 @@ Manually trigger a rating refresh for one or all clinics.
 GET /api/health/photo-status
 ```
 
-Returns last photo refresh time for monitoring. Useful for external schedulers.
+Returns the newest photo row's update time, the Google photo budget (GLO-76) and the
+refresh-on-failure counters (GLO-144). Photos are not refreshed on a schedule, so an old
+`lastPhotoRefresh` is expected.
 
 **Response:**
 ```json
@@ -240,8 +242,9 @@ Returns last photo refresh time for monitoring. Useful for external schedulers.
   "status": "ok",
   "lastPhotoRefresh": "2025-02-27T12:00:00.000Z",
   "daysSinceRefresh": 2.5,
-  "refreshIntervalDays": 7,
-  "message": "Photos are within refresh interval"
+  "googlePhotoBudget": { "limit": 500, "windowHours": 24, "used": 12, "remaining": 488, "exhausted": false },
+  "photoRefreshOnFailure": { "disabled": false, "dailyCap": 50, "usedLast24h": 1, "remaining": 49, "cooldownDays": 7 },
+  "message": "Google photos refresh per clinic only when a reference breaks (GLO-144)"
 }
 ```
 
@@ -250,7 +253,7 @@ Returns last photo refresh time for monitoring. Useful for external schedulers.
 POST /api/admin/refresh-photos
 ```
 
-Manually trigger a photo refresh for all clinics. For use by external schedulers (cron-job.org, GitHub Actions) when in-process cron may not run reliably. Google photo references expire after ~30-60 days; weekly refresh prevents broken images.
+Manually trigger a photo refresh for every clinic that has no photos of its own. Requires `X-API-Key`. Costs one Google Place Details call per clinic (~$8 a run), so use it by hand only; do not schedule it. Day to day, a clinic's Google photo references are refreshed automatically only when the photo proxy finds one broken (at most once per clinic per 7 days, 50 clinics a day; see `docs/GOOGLE_PLACES_COSTS.md`).
 
 **Response:**
 ```json
@@ -351,12 +354,15 @@ Runs **daily at 2:00 AM** to refresh ratings and reviews for all clinics.
 
 ### Photo Refresh Job
 
-Runs **monthly on the 1st** at 2:00 AM to refresh photo references for all clinics.
+There is **no scheduled photo refresh** (GLO-144). The weekly refresh of every clinic was
+~75% of ongoing Google cost. Instead:
 
-- **Schedule:** Monthly on the 1st at 2:00 AM (configurable)
-- **Purpose:** Prevents photo reference expiration (Google references expire after 6-12 months)
-- **Processing:** Fetches up to 20 photos per clinic
-- **Rate Limiting:** 200ms delay between clinics to avoid API quota issues
+- **On failure:** when the photo proxy gets a 400/404/410 from Google for a stored reference, it
+  asks `utils/photoRefreshOnFailure.js` to refresh that clinic (one Place Details call).
+- **Limits:** once per clinic per 7 days; at most `PHOTO_REFRESH_ON_FAILURE_DAILY_CAP` (default 50)
+  clinics per rolling 24h; never for clinics with photos of their own (user uploads); never when
+  `DISABLE_SCHEDULED_JOBS=true`.
+- **Processing:** up to 20 photos per clinic; a failed Google call never deletes stored photos.
 
 **Manual Photo Refresh:**
 ```bash

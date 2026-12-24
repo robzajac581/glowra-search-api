@@ -5,8 +5,10 @@ const { expirePhotoCache } = require('../utils/photoCache');
 const { requireGooglePlacesApiKey } = require('../utils/photoUrl');
 const clinicDeletionService = require('../clinic-management/services/clinicDeletionService');
 
-// Configuration for refresh intervals (in days)
-const PHOTO_REFRESH_INTERVAL_DAYS = 7; // Weekly - Google photo references expire in 30-60 days
+// Photos are no longer refreshed on a schedule. The weekly refresh of every
+// clinic was ~75% of ongoing Google cost (one Place Details call per clinic per
+// week). A clinic's Google photo references are now refreshed only when the
+// photo proxy sees one fail; see utils/photoRefreshOnFailure.js. (GLO-144)
 // Ratings: each clinic is refreshed once its LastRatingUpdate is older than
 // this. Was 1 (every clinic, every day), which was ~$215/month of Place Details
 // + Atmosphere Data on the October 2026 Google invoice. Ratings move slowly.
@@ -19,25 +21,24 @@ const RATING_REFRESH_MAX_PER_RUN = Number.parseInt(process.env.RATING_REFRESH_MA
   : 50;
 
 /**
- * Scheduled job to refresh Google Places ratings and photos for all clinics
+ * Scheduled job to refresh Google Places ratings
  * - Ratings: nightly at 2 AM, but only clinics whose rating is older than
  *   RATING_REFRESH_INTERVAL_DAYS (30), at most RATING_REFRESH_MAX_PER_RUN per night
- * - Photos: Weekly (Sundays) at 2 AM
+ * - Photos: NOT scheduled. Refreshed per clinic only when a photo fails
+ *   (utils/photoRefreshOnFailure.js, GLO-144)
  * - Deleted clinics cleanup: Daily at 3 AM
- * 
- * IMPORTANT: This also runs a startup check to catch missed jobs!
- * Since in-process cron jobs don't persist state across restarts,
- * we check the database on startup to see if any refresh is overdue.
+ *
+ * A startup check logs photo freshness but makes no Google calls.
  */
 function initRatingRefreshJob() {
   // Schedule: Run every day at 2 AM (0 2 * * *)
   // Format: minute hour day month dayOfWeek
   const cronSchedule = '0 2 * * *';
   
-  console.log('Initializing rating and photo refresh cron job...');
+  console.log('Initializing rating refresh cron job...');
   console.log(`Schedule: Daily at 2:00 AM (${cronSchedule})`);
   console.log(`  - Ratings: clinics older than ${RATING_REFRESH_INTERVAL_DAYS} days, max ${RATING_REFRESH_MAX_PER_RUN}/night`);
-  console.log('  - Photos: Weekly (every Sunday)');
+  console.log('  - Photos: not scheduled; refreshed only when a photo fails (GLO-144)');
   
   // Initialize deleted clinics cleanup job (runs at 3 AM)
   initDeletedClinicsCleanupJob();
@@ -56,13 +57,7 @@ function initRatingRefreshJob() {
     try {
       // Only clinics whose rating has gone stale (monthly cadence per clinic)
       await refreshAllClinicRatings();
-      
-      // Refresh photos weekly (every Sunday) - Google photo references expire after ~30-60 days
-      const today = new Date();
-      if (today.getDay() === 0) { // 0 = Sunday
-        console.log('\n🖼️  Weekly photo refresh starting...');
-        await refreshAllClinicPhotos();
-      }
+      // No weekly photo refresh (GLO-144): photos refresh on failure only.
     } catch (error) {
       console.error('Error in scheduled refresh:', error);
       // Don't crash the app, just log the error
@@ -102,23 +97,16 @@ async function checkAndRunOverdueJobs() {
     const now = new Date();
     
     console.log(`Last photo update: ${lastPhotoUpdate ? lastPhotoUpdate.toISOString() : 'Never'}`);
-    
-    // Check if photo refresh is overdue (more than PHOTO_REFRESH_INTERVAL_DAYS days old)
-    if (!lastPhotoUpdate) {
-      console.log('🖼️  No photos found - running initial photo fetch...');
-      await refreshAllClinicPhotos();
-    } else {
+
+    // Informational only. This used to run refreshAllClinicPhotos() when the
+    // newest photo row was >7 days old, i.e. a full Google pass over every
+    // clinic triggered by a deploy. Photos now refresh per clinic on failure
+    // (GLO-144); the full pass is manual only (POST /api/admin/refresh-photos).
+    if (lastPhotoUpdate) {
       const daysSincePhotoUpdate = (now - new Date(lastPhotoUpdate)) / (1000 * 60 * 60 * 24);
-      console.log(`Days since last photo update: ${daysSincePhotoUpdate.toFixed(1)}`);
-      
-      if (daysSincePhotoUpdate > PHOTO_REFRESH_INTERVAL_DAYS) {
-        console.log(`🖼️  Photo refresh overdue (>${PHOTO_REFRESH_INTERVAL_DAYS} days) - running now...`);
-        await refreshAllClinicPhotos();
-      } else {
-        console.log(`✓ Photos are fresh (last updated ${daysSincePhotoUpdate.toFixed(1)} days ago)`);
-      }
+      console.log(`Days since last photo update: ${daysSincePhotoUpdate.toFixed(1)} (no automatic full refresh)`);
     }
-    
+
     // Ratings are NOT refreshed at startup. Deploys are frequent, and the
     // nightly run already picks up every clinic past its interval, so a boot
     // check would only re-spend on the same stale rows after each deploy.
@@ -300,12 +288,133 @@ async function deletePhotoRows(pool, rows) {
   }
 }
 
+// A clinic "has its own photos" when it has any ClinicPhotos row that did not
+// come from Google. Today that is a user upload; website photos (GLO-80/83)
+// should be added here once they have a marker. Such clinics are never
+// refreshed from Google. (GLO-144)
+const OWN_PHOTO_SQL = `PhotoReference LIKE 'user-upload%'`;
+
 /**
- * Refresh photos for all clinics with PlaceIDs
- * Fetches fresh photo references from Google Places API to prevent expiration
- * Google photo references can expire after ~30-60 days, so we refresh weekly
- * Preserves user-uploaded photos (PhotoReference LIKE 'user-upload%')
- * Updates Google photo rows in place so PhotoIDs remain stable across refreshes
+ * Refresh one clinic's Google photo references from Google Places.
+ * One billable Place Details call. Throws on a Google error before touching
+ * any row, so a failed call can never wipe stored photos (GLO-73/GLO-74).
+ * Preserves user-uploaded photos and updates Google rows in place so PhotoIDs
+ * stay stable across refreshes.
+ *
+ * @returns {Promise<{photos: number}>}
+ */
+async function refreshClinicPhotos(pool, clinic) {
+  const photos = await fetchPlacePhotos(clinic.PlaceID);
+
+  // Existing Google photo rows, in display order. These are updated in
+  // place rather than deleted and re-inserted, so PhotoIDs stay stable -
+  // photo URLs already served to browsers/crawlers keep working, and the
+  // photo cache (keyed on PhotoID) is not orphaned on every refresh.
+  const existingResult = await pool.request()
+    .input('clinicId', sql.Int, clinic.ClinicID)
+    .query(`
+      SELECT PhotoID, PhotoReference
+      FROM ClinicPhotos
+      WHERE ClinicID = @clinicId AND PhotoReference NOT LIKE 'user-upload%'
+      ORDER BY DisplayOrder ASC
+    `);
+  const existingPhotos = existingResult.recordset;
+
+  if (!photos || photos.length === 0) {
+    console.log(`   ⊘ No photos available for ${clinic.ClinicName}`);
+    // Still remove Google photos even if no new ones (preserves user uploads)
+    await deletePhotoRows(pool, existingPhotos);
+    return { photos: 0 };
+  }
+
+  // Get current max display order for user photos (to append Google photos after them)
+  const maxOrderResult = await pool.request()
+    .input('clinicId', sql.Int, clinic.ClinicID)
+    .query(`SELECT ISNULL(MAX(DisplayOrder), -1) as MaxOrder FROM ClinicPhotos WHERE ClinicID = @clinicId AND PhotoReference LIKE 'user-upload%'`);
+  const startDisplayOrder = (maxOrderResult.recordset[0]?.MaxOrder ?? -1) + 1;
+
+  // Store Google photos (limit to 20 per clinic)
+  const photosToStore = photos.slice(0, 20);
+
+  for (let i = 0; i < photosToStore.length; i++) {
+    const photo = photosToStore[i];
+
+    // Extract attribution text from HTML attributions array
+    const attributionText = photo.attributions && photo.attributions.length > 0
+      ? photo.attributions.join('; ').replace(/<[^>]*>/g, '') // Strip HTML tags
+      : null;
+
+    const isPrimary = (startDisplayOrder === 0 && i === 0) ? 1 : 0; // First photo is primary only if no user photos
+    const displayOrder = startDisplayOrder + i;
+    const existingPhoto = existingPhotos[i];
+
+    if (existingPhoto) {
+      await pool.request()
+        .input('photoId', sql.Int, existingPhoto.PhotoID)
+        .input('photoReference', sql.NVarChar(1000), photo.reference)
+        // Keyless by construction (parsePhotos). PhotoURL is NOT NULL so it
+        // cannot be cleared, but nothing reads it for Google-referenced
+        // rows any more - PhotoReference is the authoritative column and
+        // the key is spliced in at serve time. See utils/photoUrl.js.
+        .input('photoURL', sql.NVarChar(2000), photo.urls.large)
+        .input('width', sql.Int, photo.width)
+        .input('height', sql.Int, photo.height)
+        .input('attributionText', sql.NVarChar(500), attributionText)
+        .input('isPrimary', sql.Bit, isPrimary)
+        .input('displayOrder', sql.Int, displayOrder)
+        .query(`
+          UPDATE ClinicPhotos
+          SET PhotoReference = @photoReference,
+              PhotoURL = @photoURL,
+              Width = @width,
+              Height = @height,
+              AttributionText = @attributionText,
+              IsPrimary = @isPrimary,
+              DisplayOrder = @displayOrder,
+              LastUpdated = GETDATE()
+          WHERE PhotoID = @photoId
+        `);
+
+      // The row now points at a different Google photo, so anything
+      // cached under this PhotoID is out of date. Expire it (rather than
+      // delete) so it is refetched but remains usable as a fallback.
+      if (existingPhoto.PhotoReference !== photo.reference) {
+        await expirePhotoCache(existingPhoto.PhotoID);
+      }
+    } else {
+      await pool.request()
+        .input('clinicId', sql.Int, clinic.ClinicID)
+        .input('photoReference', sql.NVarChar(1000), photo.reference)
+        // Keyless by construction (parsePhotos); see the UPDATE above.
+        .input('photoURL', sql.NVarChar(2000), photo.urls.large)
+        .input('width', sql.Int, photo.width)
+        .input('height', sql.Int, photo.height)
+        .input('attributionText', sql.NVarChar(500), attributionText)
+        .input('isPrimary', sql.Bit, isPrimary)
+        .input('displayOrder', sql.Int, displayOrder)
+        .query(`
+          INSERT INTO ClinicPhotos (
+            ClinicID, PhotoReference, PhotoURL, Width, Height,
+            AttributionText, IsPrimary, DisplayOrder, LastUpdated
+          ) VALUES (
+            @clinicId, @photoReference, @photoURL, @width, @height,
+            @attributionText, @isPrimary, @displayOrder, GETDATE()
+          )
+        `);
+    }
+  }
+
+  // Google returned fewer photos than we had stored - drop the leftovers
+  await deletePhotoRows(pool, existingPhotos.slice(photosToStore.length));
+
+  return { photos: photosToStore.length };
+}
+
+/**
+ * Refresh photos for all clinics with PlaceIDs. MANUAL ONLY since GLO-144:
+ * reachable from POST /api/admin/refresh-photos (key-protected), never from a
+ * schedule or startup. One Place Details call per clinic (~450 calls, ~$8).
+ * Clinics with their own (non-Google) photos are skipped.
  */
 async function refreshAllClinicPhotos() {
   let pool;
@@ -315,11 +424,8 @@ async function refreshAllClinicPhotos() {
   // This is the guard the 2026-10-07 outage needed. The job ran for the first
   // time in a process whose GOOGLE_PLACES_API_KEY was blank, and because
   // nothing checked, it "succeeded" its way through all 3,909 photo rows
-  // writing "?key=&photoreference=..." into every one. The per-clinic catch
-  // below would have turned that into 436 logged failures and no writes if
-  // the key check had existed at the time; this makes the check explicit and
-  // up front, so the job aborts before it opens a single transaction rather
-  // than discovering the problem 436 times.
+  // writing "?key=&photoreference=..." into every one. This makes the check
+  // explicit and up front, so the job aborts before touching any row.
   try {
     requireGooglePlacesApiKey('refreshAllClinicPhotos');
   } catch (error) {
@@ -333,16 +439,20 @@ async function refreshAllClinicPhotos() {
   try {
     pool = await db.getConnection();
 
-    // Get all clinics with PlaceIDs
+    // Clinics with PlaceIDs and no photos of their own
     const result = await pool.request().query(`
-      SELECT ClinicID, ClinicName, PlaceID
-      FROM Clinics
-      WHERE PlaceID IS NOT NULL
-      ORDER BY ClinicID ASC;
+      SELECT c.ClinicID, c.ClinicName, c.PlaceID
+      FROM Clinics c
+      WHERE c.PlaceID IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM ClinicPhotos own
+          WHERE own.ClinicID = c.ClinicID AND own.${OWN_PHOTO_SQL}
+        )
+      ORDER BY c.ClinicID ASC;
     `);
 
     const clinics = result.recordset;
-    
+
     if (clinics.length === 0) {
       console.log('   No clinics with PlaceIDs found');
       return { total: 0, updated: 0, failed: 0 };
@@ -354,126 +464,19 @@ async function refreshAllClinicPhotos() {
     let failCount = 0;
     let totalPhotosStored = 0;
 
-    // Process each clinic
     for (const clinic of clinics) {
       try {
-        // Fetch photos from Google Places API. A throw here is caught by the
-        // per-clinic catch below and counted as a failure - crucially, it does
-        // NOT reach the deletion branch, so a transient API error can no
-        // longer wipe a clinic's stored photos.
-        const photos = await fetchPlacePhotos(clinic.PlaceID);
-
-        // Existing Google photo rows, in display order. These are updated in
-        // place rather than deleted and re-inserted, so PhotoIDs stay stable -
-        // photo URLs already served to browsers/crawlers keep working, and the
-        // photo cache (keyed on PhotoID) is not orphaned on every refresh.
-        const existingResult = await pool.request()
-          .input('clinicId', sql.Int, clinic.ClinicID)
-          .query(`
-            SELECT PhotoID, PhotoReference
-            FROM ClinicPhotos
-            WHERE ClinicID = @clinicId AND PhotoReference NOT LIKE 'user-upload%'
-            ORDER BY DisplayOrder ASC
-          `);
-        const existingPhotos = existingResult.recordset;
-
-        if (!photos || photos.length === 0) {
-          console.log(`   ⊘ No photos available for ${clinic.ClinicName}`);
-          // Still remove Google photos even if no new ones (preserves user uploads)
-          await deletePhotoRows(pool, existingPhotos);
-          continue;
+        // A throw (Google or DB error) is counted as a failure and never
+        // reaches the deletion branch, so stored photos survive it.
+        const { photos } = await refreshClinicPhotos(pool, clinic);
+        if (photos > 0) {
+          successCount++;
+          totalPhotosStored += photos;
+          console.log(`   ✓ Refreshed ${photos} photos for ${clinic.ClinicName}`);
         }
 
-        // Get current max display order for user photos (to append Google photos after them)
-        const maxOrderResult = await pool.request()
-          .input('clinicId', sql.Int, clinic.ClinicID)
-          .query(`SELECT ISNULL(MAX(DisplayOrder), -1) as MaxOrder FROM ClinicPhotos WHERE ClinicID = @clinicId AND PhotoReference LIKE 'user-upload%'`);
-        const startDisplayOrder = (maxOrderResult.recordset[0]?.MaxOrder ?? -1) + 1;
-
-        // Store Google photos (limit to 20 per clinic)
-        const photosToStore = photos.slice(0, 20);
-
-        for (let i = 0; i < photosToStore.length; i++) {
-          const photo = photosToStore[i];
-
-          // Extract attribution text from HTML attributions array
-          const attributionText = photo.attributions && photo.attributions.length > 0
-            ? photo.attributions.join('; ').replace(/<[^>]*>/g, '') // Strip HTML tags
-            : null;
-
-          const isPrimary = (startDisplayOrder === 0 && i === 0) ? 1 : 0; // First photo is primary only if no user photos
-          const displayOrder = startDisplayOrder + i;
-          const existingPhoto = existingPhotos[i];
-
-          if (existingPhoto) {
-            await pool.request()
-              .input('photoId', sql.Int, existingPhoto.PhotoID)
-              .input('photoReference', sql.NVarChar(1000), photo.reference)
-              // Keyless by construction (parsePhotos). PhotoURL is NOT NULL so it
-              // cannot be cleared, but nothing reads it for Google-referenced
-              // rows any more - PhotoReference is the authoritative column and
-              // the key is spliced in at serve time. See utils/photoUrl.js.
-              .input('photoURL', sql.NVarChar(2000), photo.urls.large)
-              .input('width', sql.Int, photo.width)
-              .input('height', sql.Int, photo.height)
-              .input('attributionText', sql.NVarChar(500), attributionText)
-              .input('isPrimary', sql.Bit, isPrimary)
-              .input('displayOrder', sql.Int, displayOrder)
-              .query(`
-                UPDATE ClinicPhotos
-                SET PhotoReference = @photoReference,
-                    PhotoURL = @photoURL,
-                    Width = @width,
-                    Height = @height,
-                    AttributionText = @attributionText,
-                    IsPrimary = @isPrimary,
-                    DisplayOrder = @displayOrder,
-                    LastUpdated = GETDATE()
-                WHERE PhotoID = @photoId
-              `);
-
-            // The row now points at a different Google photo, so anything
-            // cached under this PhotoID is out of date. Expire it (rather than
-            // delete) so it is refetched but remains usable as a fallback.
-            if (existingPhoto.PhotoReference !== photo.reference) {
-              await expirePhotoCache(existingPhoto.PhotoID);
-            }
-          } else {
-            await pool.request()
-              .input('clinicId', sql.Int, clinic.ClinicID)
-              .input('photoReference', sql.NVarChar(1000), photo.reference)
-              // Keyless by construction (parsePhotos). PhotoURL is NOT NULL so it
-              // cannot be cleared, but nothing reads it for Google-referenced
-              // rows any more - PhotoReference is the authoritative column and
-              // the key is spliced in at serve time. See utils/photoUrl.js.
-              .input('photoURL', sql.NVarChar(2000), photo.urls.large)
-              .input('width', sql.Int, photo.width)
-              .input('height', sql.Int, photo.height)
-              .input('attributionText', sql.NVarChar(500), attributionText)
-              .input('isPrimary', sql.Bit, isPrimary)
-              .input('displayOrder', sql.Int, displayOrder)
-              .query(`
-                INSERT INTO ClinicPhotos (
-                  ClinicID, PhotoReference, PhotoURL, Width, Height,
-                  AttributionText, IsPrimary, DisplayOrder, LastUpdated
-                ) VALUES (
-                  @clinicId, @photoReference, @photoURL, @width, @height,
-                  @attributionText, @isPrimary, @displayOrder, GETDATE()
-                )
-              `);
-          }
-        }
-
-        // Google returned fewer photos than we had stored - drop the leftovers
-        await deletePhotoRows(pool, existingPhotos.slice(photosToStore.length));
-
-        successCount++;
-        totalPhotosStored += photosToStore.length;
-        console.log(`   ✓ Refreshed ${photosToStore.length} photos for ${clinic.ClinicName}`);
-        
         // Rate limiting delay (200ms between clinics to avoid API rate limits)
         await new Promise(resolve => setTimeout(resolve, 200));
-        
       } catch (error) {
         failCount++;
         console.error(`   ✗ Error refreshing photos for ${clinic.ClinicName}:`, error.message);
@@ -495,7 +498,7 @@ async function refreshAllClinicPhotos() {
     console.log('----------------------------\n');
 
     return summary;
-    
+
   } catch (error) {
     console.error('Fatal error in refreshAllClinicPhotos:', error);
     throw error;
@@ -540,6 +543,8 @@ module.exports = {
   initRatingRefreshJob,
   refreshAllClinicRatings,
   refreshAllClinicPhotos,
+  refreshClinicPhotos,
+  OWN_PHOTO_SQL,
   checkAndRunOverdueJobs,
   manualRefresh,
   initDeletedClinicsCleanupJob

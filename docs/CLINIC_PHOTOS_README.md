@@ -192,6 +192,10 @@ curl http://localhost:3001/api/clinics/1/photos?limit=5
 
 ### Refresh Photos
 
+> **Outdated advice below (GLO-144):** do not schedule photo refreshes. Each clinic costs a
+> billable Place Details call. Photos now refresh per clinic only when the proxy finds a broken
+> reference; see `docs/GOOGLE_PLACES_COSTS.md`.
+
 **Recommended**: Weekly or monthly
 
 ```bash
