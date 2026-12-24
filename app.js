@@ -76,6 +76,21 @@ app.use(express.urlencoded({ limit: '15mb', extended: true }));
 // Photo cache configuration (shared with the refresh job so cache keys match)
 const { PHOTO_CACHE_DIR, PHOTO_CACHE_DURATION, cacheKeyForPhoto } = require('./utils/photoCache');
 const { photoBudget } = require('./utils/googlePhotoBudget');
+// GLO-144: Google photo references are refreshed only when one breaks.
+const { photoRefreshOnFailure, isBrokenReferenceError } = require('./utils/photoRefreshOnFailure');
+
+/**
+ * A Google photo fetch failed. If the reference itself is broken (expired or
+ * invalid), ask for the clinic's references to be refreshed. Fire and forget:
+ * the refresher enforces the per-clinic cooldown, the daily cap and the
+ * own-photos skip, and never throws.
+ */
+function requestPhotoRefreshIfBroken(clinicId, fetchError) {
+  if (clinicId == null || !isBrokenReferenceError(fetchError)) return;
+  photoRefreshOnFailure().request(clinicId)
+    .then((outcome) => console.log(`[GLO-144] broken photo reference for clinic ${clinicId}: ${outcome}`))
+    .catch(() => {});
+}
 
 // Serve-time photo URL construction. The Google Places API key is a credential
 // read from the environment per request, never a value stored in a column and
@@ -408,6 +423,7 @@ app.get('/api/photos/clinic/:clinicId', async (req, res) => {
 
     } catch (fetchError) {
       console.error(`Failed to fetch photo for clinic ${clinicId}:`, fetchError.message);
+      if (isGooglePhoto) requestPhotoRefreshIfBroken(clinic.ClinicID, fetchError);
 
       // Check for specific error types
       if (fetchError.response?.status === 429) {
@@ -613,6 +629,9 @@ app.get('/api/photos/proxy/:photoId', async (req, res) => {
 
     } catch (fetchError) {
       console.error(`Failed to fetch photo ${photoId}:`, fetchError.message);
+      if (isGooglePhotoReference(photo.PhotoReference)) {
+        requestPhotoRefreshIfBroken(photo.ClinicID, fetchError);
+      }
 
       // Live fetch failed but we have an expired cached copy on disk -
       // serve it rather than showing the user a broken image. A short
@@ -2476,23 +2495,20 @@ app.get('/api/health/photo-status', async (req, res) => {
 
     const lastPhotoUpdate = photoResult.recordset[0]?.LastUpdated;
     const now = new Date();
-    const PHOTO_REFRESH_INTERVAL_DAYS = 7;
     const daysSinceUpdate = lastPhotoUpdate
       ? (now - new Date(lastPhotoUpdate)) / (1000 * 60 * 60 * 24)
       : null;
-    const isOverdue = lastPhotoUpdate
-      ? daysSinceUpdate > PHOTO_REFRESH_INTERVAL_DAYS
-      : true;
 
+    // No "overdue" any more (GLO-144): photos are not refreshed on a schedule,
+    // only per clinic when a Google reference breaks, so an old newest-row
+    // timestamp is expected and not a problem.
     res.json({
-      status: isOverdue ? 'overdue' : 'ok',
+      status: 'ok',
       lastPhotoRefresh: lastPhotoUpdate ? lastPhotoUpdate.toISOString() : null,
       daysSinceRefresh: daysSinceUpdate !== null ? Math.round(daysSinceUpdate * 10) / 10 : null,
-      refreshIntervalDays: PHOTO_REFRESH_INTERVAL_DAYS,
       googlePhotoBudget: photoBudget.stats(),
-      message: isOverdue
-        ? 'Photo refresh is overdue. Consider triggering manually via POST /api/admin/refresh-photos'
-        : 'Photos are within refresh interval'
+      photoRefreshOnFailure: photoRefreshOnFailure().stats(),
+      message: 'Google photos refresh per clinic only when a reference breaks (GLO-144)'
     });
   } catch (error) {
     console.error('Error in /api/health/photo-status:', error);
@@ -2511,8 +2527,9 @@ app.get('/api/health/photo-status', async (req, res) => {
  * cron may not run reliably (e.g., serverless, frequent restarts).
  *
  * Requires the X-API-Key header (CLINIC_MANAGEMENT_API_KEY). Each call refreshes
- * every clinic and bills ~1 Google Place Details call per clinic, so it must
- * never be anonymous. (GLO-93, docs/GOOGLE_PLACES_COSTS.md)
+ * every clinic without photos of its own and bills ~1 Google Place Details call
+ * per clinic, so it must never be anonymous. (GLO-93, docs/GOOGLE_PLACES_COSTS.md)
+ * Manual use only: nothing schedules it since GLO-144.
  */
 app.post('/api/admin/refresh-photos', apiKeyAuth, async (req, res) => {
   try {
@@ -2692,12 +2709,11 @@ app.use((err, req, res, next) => {
 
 // Initialize scheduled jobs.
 //
-// Guarded because this is not inert on startup: initRatingRefreshJob schedules
-// a check that runs ~10s after boot and, if a refresh is overdue, fetches
-// ratings and photos from Google Places for every clinic in the database. That
-// is billable work triggered by the mere act of starting the process — which
-// makes running this API locally against the production database unsafe by
-// default, and that is exactly what anyone debugging a prod query wants to do.
+// Guarded because these jobs call Google Places (the nightly rating refresh)
+// and delete old clinics. The startup check no longer triggers a full photo
+// refresh (GLO-144), but a local process against the production database should
+// still run no jobs. DISABLE_SCHEDULED_JOBS=true also turns off the photo
+// proxy's refresh-on-failure (utils/photoRefreshOnFailure.js).
 // Set DISABLE_SCHEDULED_JOBS=true in a local .env; Render leaves it unset.
 if (String(process.env.DISABLE_SCHEDULED_JOBS).toLowerCase() === 'true') {
   console.log('Scheduled jobs disabled via DISABLE_SCHEDULED_JOBS — no rating/photo refresh will run.');
@@ -2729,6 +2745,13 @@ Promise.race([
 ]).then((loaded) => {
   if (loaded === null) console.warn('[GLO-76] photo budget reload timed out; starting from 0');
   else console.log(`[GLO-76] photo budget: ${photoBudget.stats().used}/${photoBudget.stats().limit} used in window`);
+  // GLO-144: reload today's on-failure refresh count so a deploy does not
+  // reset the daily cap. Read-only, and skipped when refreshes are disabled.
+  const refresher = photoRefreshOnFailure();
+  if (!refresher.stats().disabled) {
+    refresher.hydrate().then((n) =>
+      console.log(`[GLO-144] photo refresh on failure: ${n}/${refresher.stats().dailyCap} used in last 24h`));
+  }
   app.listen(port, () => {
     console.log(`Server running on port ${port}`);
   });
