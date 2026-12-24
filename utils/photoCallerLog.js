@@ -24,13 +24,22 @@ function describePhotoCaller(req) {
   return `ua=${userAgent ? quoted(userAgent) : 'none'} sec-fetch=${fetchDest ? quoted(fetchDest) : 'none'}`;
 }
 
-/** Call only when a billed Google fetch is about to happen. Never throws. */
-function logBilledPhotoFetch(req, photoId, log = console) {
+function logPhotoCaller(tag, req, photoId, log) {
   try {
-    log.log(`[photo-fetch] photo=${photoId} ${describePhotoCaller(req)}`);
+    log.log(`[${tag}] photo=${photoId} ${describePhotoCaller(req)}`);
   } catch {
     // Logging must never cost a visitor their photo.
   }
 }
 
-module.exports = { describePhotoCaller, logBilledPhotoFetch, MAX_USER_AGENT };
+/** Call only when a billed Google fetch is about to happen. Never throws. */
+function logBilledPhotoFetch(req, photoId, log = console) {
+  logPhotoCaller('photo-fetch', req, photoId, log);
+}
+
+/** Call when a caller was refused a billed fetch. Never throws. */
+function logBlockedPhotoFetch(req, photoId, log = console) {
+  logPhotoCaller('photo-blocked', req, photoId, log);
+}
+
+module.exports = { describePhotoCaller, logBilledPhotoFetch, logBlockedPhotoFetch, MAX_USER_AGENT };
