@@ -1,6 +1,6 @@
 const cron = require('node-cron');
 const { sql, db } = require('../db');
-const { batchFetchPlaceDetails, fetchPlacePhotos, RATING_ONLY_FIELDS } = require('../utils/googlePlaces');
+const { fetchPlacePhotos } = require('../utils/googlePlaces');
 const { expirePhotoCache } = require('../utils/photoCache');
 const { requireGooglePlacesApiKey } = require('../utils/photoUrl');
 const clinicDeletionService = require('../clinic-management/services/clinicDeletionService');
@@ -9,37 +9,21 @@ const clinicDeletionService = require('../clinic-management/services/clinicDelet
 // clinic was ~75% of ongoing Google cost (one Place Details call per clinic per
 // week). A clinic's Google photo references are now refreshed only when the
 // photo proxy sees one fail; see utils/photoRefreshOnFailure.js. (GLO-144)
-// Ratings: each clinic is refreshed once its LastRatingUpdate is older than
-// this. Was 1 (every clinic, every day), which was ~$215/month of Place Details
-// + Atmosphere Data on the October 2026 Google invoice. Ratings move slowly.
-const RATING_REFRESH_INTERVAL_DAYS = 30;
-// Hard ceiling on Places calls per nightly rating run. A steady state needs
-// ~clinics/30 (about 15); the cap bounds the cost of a mass-stale event, e.g.
-// many new clinics or a column reset, at ~50 calls/day.
-const RATING_REFRESH_MAX_PER_RUN = Number.parseInt(process.env.RATING_REFRESH_MAX_PER_RUN, 10) > 0
-  ? Number.parseInt(process.env.RATING_REFRESH_MAX_PER_RUN, 10)
-  : 50;
+// Ratings are not refreshed on a schedule either: a clinic's rating is
+// refreshed when someone views the clinic; see utils/ratingRefreshOnView.js.
+// (GLO-145)
 
 /**
- * Scheduled job to refresh Google Places ratings
- * - Ratings: nightly at 2 AM, but only clinics whose rating is older than
- *   RATING_REFRESH_INTERVAL_DAYS (30), at most RATING_REFRESH_MAX_PER_RUN per night
- * - Photos: NOT scheduled. Refreshed per clinic only when a photo fails
- *   (utils/photoRefreshOnFailure.js, GLO-144)
+ * Initialize scheduled jobs. None of them calls Google.
  * - Deleted clinics cleanup: Daily at 3 AM
  *
- * A startup check logs photo freshness but makes no Google calls.
+ * A startup check logs photo freshness.
  */
-function initRatingRefreshJob() {
-  // Schedule: Run every day at 2 AM (0 2 * * *)
-  // Format: minute hour day month dayOfWeek
-  const cronSchedule = '0 2 * * *';
-  
-  console.log('Initializing rating refresh cron job...');
-  console.log(`Schedule: Daily at 2:00 AM (${cronSchedule})`);
-  console.log(`  - Ratings: clinics older than ${RATING_REFRESH_INTERVAL_DAYS} days, max ${RATING_REFRESH_MAX_PER_RUN}/night`);
+function initScheduledJobs() {
+  console.log('Initializing scheduled jobs...');
+  console.log('  - Ratings: not scheduled; refreshed when a clinic is viewed (GLO-145)');
   console.log('  - Photos: not scheduled; refreshed only when a photo fails (GLO-144)');
-  
+
   // Initialize deleted clinics cleanup job (runs at 3 AM)
   initDeletedClinicsCleanupJob();
 
@@ -49,29 +33,6 @@ function initRatingRefreshJob() {
       console.error('Error in startup overdue job check:', error);
     });
   }, 10000); // 10 second delay after startup
-
-  const job = cron.schedule(cronSchedule, async () => {
-    console.log('\n=== Starting scheduled rating refresh ===');
-    console.log(`Time: ${new Date().toISOString()}`);
-
-    try {
-      // Only clinics whose rating has gone stale (monthly cadence per clinic)
-      await refreshAllClinicRatings();
-      // No weekly photo refresh (GLO-144): photos refresh on failure only.
-    } catch (error) {
-      console.error('Error in scheduled refresh:', error);
-      // Don't crash the app, just log the error
-    }
-
-    console.log('=== Scheduled refresh completed ===\n');
-  }, {
-    scheduled: true,
-    timezone: process.env.TZ || 'America/New_York' // Use environment timezone or default to EST
-  });
-
-  console.log('Rating refresh cron job initialized successfully');
-  
-  return job;
 }
 
 /**
@@ -107,172 +68,10 @@ async function checkAndRunOverdueJobs() {
       console.log(`Days since last photo update: ${daysSincePhotoUpdate.toFixed(1)} (no automatic full refresh)`);
     }
 
-    // Ratings are NOT refreshed at startup. Deploys are frequent, and the
-    // nightly run already picks up every clinic past its interval, so a boot
-    // check would only re-spend on the same stale rows after each deploy.
-
     console.log('=== Overdue job check completed ===\n');
     
   } catch (error) {
     console.error('Error checking for overdue jobs:', error);
-    throw error;
-  }
-}
-
-/**
- * Main function to refresh ratings for all clinics
- */
-async function refreshAllClinicRatings({
-  staleAfterDays = RATING_REFRESH_INTERVAL_DAYS,
-  maxClinics = RATING_REFRESH_MAX_PER_RUN
-} = {}) {
-  let pool;
-  
-  try {
-    pool = await db.getConnection();
-    
-    // Clinics with a PlaceID whose rating is missing or older than the
-    // interval, stalest first, capped per run.
-    const result = await pool.request()
-      .input('staleAfterDays', sql.Int, staleAfterDays)
-      .input('maxClinics', sql.Int, maxClinics)
-      .query(`
-      SELECT TOP (@maxClinics) ClinicID, ClinicName, PlaceID, LastRatingUpdate
-      FROM Clinics
-      WHERE PlaceID IS NOT NULL
-        AND (LastRatingUpdate IS NULL
-             OR LastRatingUpdate < DATEADD(day, -@staleAfterDays, GETDATE()))
-      -- T-SQL has no NULLS FIRST. This query previously used it, so it threw
-      -- "Incorrect syntax near 'NULLS'" on every run and the whole rating
-      -- refresh aborted here, before a single Places call. The error was
-      -- swallowed by the caller's catch, so the job looked healthy. (GLO-73)
-      ORDER BY CASE WHEN LastRatingUpdate IS NULL THEN 0 ELSE 1 END ASC,
-               LastRatingUpdate ASC;
-    `);
-
-    const clinics = result.recordset;
-    
-    if (clinics.length === 0) {
-      console.log(`No clinic ratings older than ${staleAfterDays} days - nothing to refresh`);
-      return {
-        total: 0,
-        updated: 0,
-        failed: 0
-      };
-    }
-
-    console.log(`Found ${clinics.length} clinic(s) with ratings older than ${staleAfterDays} days (cap ${maxClinics})`);
-
-    // Extract place IDs
-    const placeIds = clinics.map(c => c.PlaceID);
-
-    // Batch fetch with rate limiting
-    // Process 10 at a time with 500ms delay to avoid rate limits
-    console.log('Fetching data from Google Places API...');
-    // RATING_ONLY_FIELDS: this job persists only the rating, review count and
-    // reviews. opening_hours / business_status were being requested and then
-    // discarded, which added the Contact Data SKU to every call for nothing.
-    const results = await batchFetchPlaceDetails(placeIds, 10, 500, RATING_ONLY_FIELDS);
-
-    // Track statistics
-    let successCount = 0;
-    let failCount = 0;
-    let skippedCount = 0;
-    let noRatingCount = 0;
-
-    // Update database with results
-    console.log('Updating database...');
-    
-    for (let i = 0; i < results.length; i++) {
-      const result = results[i];
-      const clinic = clinics[i];
-
-      if (result.data && !result.error) {
-        // A Place Details call can succeed and still carry no rating - an
-        // unreviewed business, or a PlaceID that resolves to a street address
-        // rather than a listing. Writing that through would blank an existing
-        // rating AND stamp LastRatingUpdate, marking the clinic "freshly
-        // refreshed" with no data, so nothing ever flags it. Treat it as a
-        // no-data outcome instead: leave the row untouched and leave the
-        // timestamp alone, so the gap stays visible. (GLO-73)
-        if (result.data.rating === null || result.data.rating === undefined) {
-          noRatingCount++;
-          console.log(`⊘ No rating available from Google for clinic ${clinic.ClinicID} (${clinic.ClinicName})`);
-          continue;
-        }
-
-        try {
-          const reviewsJSON = JSON.stringify(result.data.reviews);
-
-          const updateRequest = pool.request();
-          updateRequest.input('clinicId', sql.Int, clinic.ClinicID);
-          updateRequest.input('rating', sql.Decimal(2, 1), result.data.rating);
-          updateRequest.input('reviewCount', sql.Int, result.data.reviewCount);
-          updateRequest.input('reviewsJSON', sql.NVarChar(sql.MAX), reviewsJSON);
-          updateRequest.input('lastUpdate', sql.DateTime, new Date());
-
-          // LastRatingUpdate is set in the same statement as the rating, so it
-          // can only advance on a successful write.
-          await updateRequest.query(`
-            UPDATE Clinics
-            SET GoogleRating = @rating,
-                GoogleReviewCount = @reviewCount,
-                GoogleReviewsJSON = @reviewsJSON,
-                LastRatingUpdate = @lastUpdate
-            WHERE ClinicID = @clinicId;
-          `);
-
-          successCount++;
-          console.log(`✓ Updated clinic ${clinic.ClinicID} (${clinic.ClinicName}): ${result.data.rating} stars, ${result.data.reviewCount} reviews`);
-        } catch (dbError) {
-          failCount++;
-          console.error(`✗ Database error for clinic ${clinic.ClinicID}:`, dbError.message);
-        }
-      } else {
-        // API fetch failed
-        if (result.error && result.error.includes('NOT_FOUND')) {
-          skippedCount++;
-          console.log(`⊘ Skipped clinic ${clinic.ClinicID} (${clinic.ClinicName}): Place not found`);
-        } else {
-          failCount++;
-          console.error(`✗ API error for clinic ${clinic.ClinicID} (${clinic.ClinicName}):`, result.error);
-        }
-      }
-    }
-
-    const summary = {
-      total: clinics.length,
-      updated: successCount,
-      failed: failCount,
-      skipped: skippedCount,
-      noRatingAvailable: noRatingCount
-    };
-
-    console.log('\n--- Refresh Summary ---');
-    console.log(`Total clinics: ${summary.total}`);
-    console.log(`Successfully updated: ${summary.updated}`);
-    console.log(`Failed: ${summary.failed}`);
-    console.log(`Skipped (place not found): ${summary.skipped}`);
-    console.log(`No rating available from Google: ${summary.noRatingAvailable}`);
-    console.log('----------------------\n');
-
-    return summary;
-  } catch (error) {
-    console.error('Fatal error in refreshAllClinicRatings:', error);
-    throw error;
-  }
-}
-
-/**
- * Manual trigger function (useful for testing or manual runs)
- */
-async function manualRefresh() {
-  console.log('Manual rating refresh triggered');
-  try {
-    const result = await refreshAllClinicRatings();
-    return result;
-  } catch (error) {
-    console.error('Manual refresh failed:', error);
     throw error;
   }
 }
@@ -540,13 +339,11 @@ function initDeletedClinicsCleanupJob() {
 }
 
 module.exports = {
-  initRatingRefreshJob,
-  refreshAllClinicRatings,
+  initScheduledJobs,
   refreshAllClinicPhotos,
   refreshClinicPhotos,
   OWN_PHOTO_SQL,
   checkAndRunOverdueJobs,
-  manualRefresh,
   initDeletedClinicsCleanupJob
 };
 

@@ -4,7 +4,8 @@ Read this before adding, changing, or running anything that calls Google Places
 (jobs, scripts, admin endpoints, the photo proxy, ingestion). Google is the only
 part of Glowra that bills per request, and it has cost real money by surprise.
 
-Last verified: 2026-11-12. Photo refresh controls updated 2026-12-24 (GLO-144).
+Last verified: 2026-11-12. Photo refresh controls updated 2026-12-24 (GLO-144),
+rating refresh controls updated 2026-12-24 (GLO-145).
 
 ## Accounts and where to look
 
@@ -44,10 +45,10 @@ made before 2026-11-12 that photos were the main cost were wrong.
 
 | Layer | Control | Where |
 |---|---|---|
-| Code | Rating refresh is **monthly per clinic**: a clinic is refreshed only once `LastRatingUpdate` is >30 days old, stalest first, **max 50 per night** (`RATING_REFRESH_MAX_PER_RUN`). No rating refresh at startup. | `jobs/scheduledRefresh.js` |
+| Code | **No scheduled rating refresh** (GLO-145). A clinic's rating is refreshed only when someone views it (`GET /api/clinics/:clinicId`, after the response is sent) and `LastRatingUpdate` is >30 days old or missing: one Details + Atmosphere call, no retries, **once per clinic per 30 days** whatever the outcome, **max 100 per rolling 24h** (`RATING_REFRESH_ON_VIEW_DAILY_CAP`), never for bots, crawlers or scripts (by user agent), never with `DISABLE_SCHEDULED_JOBS=true`. Live counters: `ratingRefreshOnView` in `/api/health/photo-status`. | `utils/ratingRefreshOnView.js` |
 | Code | **No scheduled photo refresh** (GLO-144). The weekly refresh of every clinic (~450 Details calls each Sunday, ~75% of ongoing cost) and the startup "photo refresh overdue" full pass are gone. When the photo proxy gets a 400/404/410 from Google for a stored reference, it refreshes **that clinic only**: once per clinic per 7 days, **max 50 clinics per rolling 24h** (`PHOTO_REFRESH_ON_FAILURE_DAILY_CAP`, reloaded at boot), never for clinics with photos of their own (user uploads), never with `DISABLE_SCHEDULED_JOBS=true`. Live counters: `photoRefreshOnFailure` in `/api/health/photo-status`. | `utils/photoRefreshOnFailure.js`, `jobs/scheduledRefresh.js` |
 | Code | Photo proxy stops calling Google after **500 fetches per rolling 24h** (`GOOGLE_PHOTO_FETCH_LIMIT`), serving stale cache or a 503 placeholder. The count is persisted hourly in `dbo.GooglePhotoFetchBuckets`, so deploys don't reset it. | `utils/googlePhotoBudget.js`, `utils/googlePhotoBudgetStore.js` |
-| Google | **Daily quota: 600 requests/day** on legacy Places (`billable_default`, `1/d/{project}`). Was unlimited, then 1,200. Over it, Google returns errors and the site degrades. Sundays used to land near it (593 on 2026-12-13) because of the weekly photo refresh; that refresh is gone (GLO-144), so a worst day is now ~15 ratings + 50 photo refreshes + 500 photo fetches. | Consumer quota override on the project (set via Cloud Quotas) |
+| Google | **Daily quota: 600 requests/day** on legacy Places (`billable_default`, `1/d/{project}`). Was unlimited, then 1,200. Over it, Google returns errors and the site degrades. Sundays used to land near it (593 on 2026-12-13) because of the weekly photo refresh; that refresh is gone (GLO-144), so a worst day is now 100 ratings + 50 photo refreshes + 500 photo fetches, which is over the quota only if both caps and the photo budget all max out together. | Consumer quota override on the project (set via Cloud Quotas) |
 | Google | **Budget alert $60/month**, emailing billing admins at 50/90/100/150% ($30/$54/$60/$90). | Billing → Budgets & caps |
 | Ops | **Weekly report** every Monday ~9am: call counts, month-to-date cost estimate, flags. Read-only. | `scripts/googleSpendReport.py`; scheduled task `glowra-google-spend-weekly` on Rob's Mac |
 
@@ -55,16 +56,22 @@ made before 2026-11-12 that photos were the main cost were wrong.
 "spend cap enforcement" only supports Cloud Run, Cloud Run Functions, Gemini API
 and Vertex AI. The daily quota is the hard stop.
 
-## Expected steady state (after 2026-12-24, GLO-144)
+## Expected steady state (after 2026-12-24, GLO-144 and GLO-145)
 
-- ~15 Details calls a night (ratings), plus the 7 clinics Google has no rating
-  for, which retry nightly (~$0.15/day).
+- **Ratings follow traffic.** At most one Details + Atmosphere call per viewed
+  clinic per 30 days, so never more than ~450 a month (~$10 at list price) with
+  today's catalogue, and fewer if clinics go unviewed. Hard ceiling 100/day.
 - **No weekly photo refresh.** Photo refreshes happen only for clinics whose
   stored Google reference stopped working: usually a handful a day, hard
   ceiling 50/day (~$0.85/day worst case). Was ~450 Details calls every Sunday
   (~1,950 a month, ~$33/month at list price).
 - Up to 500 photo fetches a day, usually far fewer.
 - Details calls a month should now sit well under the 5,000 free allowance.
+
+**Across restarts:** the 30-day cooldown for a clinic Google has *no rating* for
+(or whose call failed) is only kept in memory until
+`migrations/addClinicsLastRatingAttempt.sql` is run. Until then each deploy
+allows one more try per such clinic, still within the daily cap.
 
 ## Known risks and traps
 
@@ -73,8 +80,9 @@ and Vertex AI. The daily quota is the hard stop.
   (GLO-93; before that they were anonymous). Without a `clinicId`,
   refresh-ratings refreshes every clinic: ~$8–10 of Google calls per request.
 - **Starting the API locally against prod without `DISABLE_SCHEDULED_JOBS=true`**
-  schedules the nightly rating refresh and turns on photo refresh-on-failure
-  (Details calls and writes to prod photo rows when a photo fails to load). The
+  turns on the rating refresh on view and photo refresh-on-failure (Details
+  calls and writes to prod rows while you browse) and schedules the deleted
+  clinics cleanup. The
   startup check no longer runs a full photo refresh (GLO-144). The root
   `.claude/launch.json` `search-api` entry sets the flag.
 - **`POST /api/admin/refresh-photos` is now the only full photo pass**: one
@@ -105,7 +113,7 @@ Live photo-budget usage: `GET https://glowra-search-api.onrender.com/api/health/
 
 ## How to change a control
 
-- **Rating cadence**: `RATING_REFRESH_INTERVAL_DAYS` / `RATING_REFRESH_MAX_PER_RUN` in `jobs/scheduledRefresh.js` (the latter is also an env var).
+- **Rating refresh on view**: `RATING_REFRESH_ON_VIEW_DAILY_CAP` env var on Render (default 100, 0 disables all rating calls). The 30-day per-clinic cooldown is `COOLDOWN_DAYS` in `utils/ratingRefreshOnView.js`.
 - **Photo refresh on failure**: `PHOTO_REFRESH_ON_FAILURE_DAILY_CAP` env var on Render (default 50, 0 disables). The 7-day per-clinic cooldown is `COOLDOWN_DAYS` in `utils/photoRefreshOnFailure.js`.
 - **Photo budget**: `GOOGLE_PHOTO_FETCH_LIMIT` / `GOOGLE_PHOTO_FETCH_WINDOW_HOURS` env vars on Render.
 - **Daily quota**: Console → APIs & Services → Places API → Quotas, or the
@@ -121,3 +129,5 @@ Live photo-budget usage: `GET https://glowra-search-api.onrender.com/api/health/
 - 2026-11-26: daily quota lowered from 1,200 to 600 (Cloud Quotas, Rob's account).
 - 2026-12-24: weekly photo refresh of every clinic removed; photos refresh per
   clinic only when a reference breaks, capped at 50/day (GLO-144).
+- 2026-12-24: nightly rating refresh removed; ratings refresh when a clinic is
+  viewed, at most once per 30 days, capped at 100/day (GLO-145).
