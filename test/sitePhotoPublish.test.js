@@ -19,6 +19,7 @@ const jwt = require('jsonwebtoken');
 const { db, sql } = require('../db');
 const { photoBudget } = require('../utils/googlePhotoBudget');
 const { COLUMNS, _resetPhotoProvenanceCache } = require('../utils/photoProvenance');
+const { hidePhoto, unhidePhoto } = require('../utils/hiddenPhotos');
 const sitePhoto = require('../utils/sitePhoto');
 const { resolvePrimaryPhotoUrl, isGooglePhotoReference } = require('../utils/photoUrl');
 
@@ -48,7 +49,7 @@ function run(text, p) {
   if (q.startsWith('SELECT Status FROM ClinicDrafts')) return rows(store.drafts.filter((d) => d.DraftID === (p.draftId ?? p.draftID)));
   if (q.startsWith('INSERT INTO ClinicDrafts')) {
     const DraftID = store.drafts.length + 1;
-    store.drafts.push({ DraftID, Status: 'pending_review', ClinicName: p.clinicName, Category: 'Medical', PlaceID: p.placeID, DuplicateClinicID: p.duplicateClinicID });
+    store.drafts.push({ DraftID, Status: 'pending_review', ClinicName: p.clinicName, Category: 'Medical', PlaceID: p.placeID, DuplicateClinicID: p.duplicateClinicID, SubmittedAt: new Date() });
     return rows([{ DraftID }]);
   }
   if (/^SELECT DraftID, RequestID.* WHERE DraftID = @draftID/.test(q)) return rows(store.drafts.filter((d) => d.DraftID === p.draftID));
@@ -116,8 +117,26 @@ function run(text, p) {
       PhotoID: store.nextId++, ClinicID: p.clinicId, PhotoReference: p.photoReference, PhotoURL: p.photoURL ?? '',
       Width: p.width, Height: p.height, AttributionText: p.attributionText, AttributionURL: p.attributionURL,
       Source: p.source, LicenceBasis: p.licenceBasis, SourceURL: p.sourceUrl, FetchedAt: p.fetchedAt,
-      SourceETag: p.sourceETag, SourceLastModified: p.sourceLastModified
+      SourceETag: p.sourceETag, SourceLastModified: p.sourceLastModified,
+      IsPrimary: Boolean(p.isPrimary), DisplayOrder: p.displayOrder, LastUpdated: new Date()
     });
+    return rows([]);
+  }
+  // Best first, as primaryPhotoOrderSql sorts them.
+  const ranked = (clinicId) => store.photos.filter((r) => r.ClinicID === Number(clinicId)).sort((a, b) => (
+    ['user', 'site', 'google'].indexOf(kind(a)) - ['user', 'site', 'google'].indexOf(kind(b))
+    || b.IsPrimary - a.IsPrimary || a.DisplayOrder - b.DisplayOrder || a.PhotoID - b.PhotoID
+  ));
+  if (q.startsWith('SELECT COUNT(*) AS Photos, MAX(DisplayOrder)')) {
+    const own = ranked(p.clinicId);
+    if (!own.length) return rows([{ Photos: 0, LastOrder: null, HasPrimary: null }]);
+    return rows([{
+      Photos: own.length, LastOrder: Math.max(...own.map((r) => r.DisplayOrder)), HasPrimary: own.some((r) => r.IsPrimary) ? 1 : 0
+    }]);
+  }
+  if (q.startsWith('UPDATE ClinicPhotos SET IsPrimary = 1 WHERE PhotoID = ( SELECT TOP 1')) {
+    const [best] = ranked(p.clinicId);
+    store.photos = store.photos.map((r) => (r === best ? { ...r, IsPrimary: true } : r));
     return rows([]);
   }
   if (q.startsWith('DELETE FROM ClinicPhotos WHERE ClinicID')) {
@@ -126,19 +145,23 @@ function run(text, p) {
       .replaceAll("PhotoReference LIKE 'user-upload%'", "kind === 'user'")
       .replaceAll("PhotoReference LIKE 'site-image-%'", "kind === 'site'")
       .replace(/PhotoID NOT IN \(([\d, ]+)\)/g, '![$1].includes(id)')
+      .replaceAll('LastUpdated <= (SELECT SubmittedAt FROM ClinicDrafts WHERE DraftID = @draftId)', 'seen')
+      .replaceAll('1 = 1', 'true')
       .replaceAll(' AND ', ' && ').replaceAll(' OR ', ' || ').replaceAll('NOT ', '!');
-    const goes = new Function('kind', 'id', `return ${condition};`);
-    store.photos = store.photos.filter((r) => r.ClinicID !== p.clinicId || !goes(kind(r), r.PhotoID));
+    const goes = new Function('kind', 'id', 'seen', `return ${condition};`);
+    const submittedAt = store.drafts.find((d) => d.DraftID === p.draftId).SubmittedAt;
+    // As in SQL, a comparison with NULL is not true.
+    const seen = (r) => Boolean(r.LastUpdated && submittedAt && r.LastUpdated <= submittedAt);
+    store.photos = store.photos.filter((r) => r.ClinicID !== p.clinicId || !goes(kind(r), r.PhotoID, seen(r)));
     return rows([]);
   }
-  if (q.startsWith('SELECT TOP 1 PhotoID FROM ClinicPhotos')) return rows(store.photos.filter((r) => r.ClinicID === p.clinicId));
   if (q.startsWith('SELECT PlaceID FROM Clinics')) return rows([{ PlaceID: store.placeId }]);
   if (q.startsWith('UPDATE Clinics') && p.placeID) { store.placeId = p.placeID; return rows([]); }
   if (q.includes('WHERE PhotoID = @photoId')) return rows(store.photos.filter((r) => r.PhotoID === p.photoId));
   if (q.includes('PrimaryPhotoReference')) {
     return rows(store.photos.slice(0, 1).map((r) => ({ ClinicID: r.ClinicID, PrimaryPhotoID: r.PhotoID, PrimaryPhotoReference: r.PhotoReference, PrimaryPhotoURL: r.PhotoURL })));
   }
-  if (/FROM ClinicPhotos WHERE ClinicID = @clinicId/.test(q)) return rows(store.photos.filter((r) => r.ClinicID === Number(p.clinicId)));
+  if (/FROM ClinicPhotos WHERE ClinicID = @clinicId/.test(q)) return rows(ranked(p.clinicId));
 
   if (q.startsWith('INSERT INTO GooglePlacesData')) { store.places.push(p); return rows([]); }
   if (q.includes('AS NextID')) return rows([{ NextID: 77 }]);
@@ -247,7 +270,7 @@ const submission = (photos, over = {}) => ({
 
 function addDraft(over = {}) {
   const DraftID = store.drafts.length + 1;
-  store.drafts.push({ DraftID, Status: 'pending_review', ClinicName: 'Test Spa', City: 'Miami', State: 'FL', Category: 'Medical', PlaceID: null, ...over });
+  store.drafts.push({ DraftID, Status: 'pending_review', ClinicName: 'Test Spa', City: 'Miami', State: 'FL', Category: 'Medical', PlaceID: null, SubmittedAt: new Date(), ...over });
   return DraftID;
 }
 const attach = (draftId, over) => call('PUT', `${ADMIN}/drafts/${draftId}/site-photo`, photoBody(over));
@@ -470,15 +493,19 @@ test('a block made after attaching still stops approval', async () => {
 });
 
 // An existing clinic (5) with PlaceID "place-a" and one photo of each kind.
-const site = { PhotoID: 1, ClinicID: 5, PhotoReference: sitePhoto.siteImageReference('b'.repeat(64)), PhotoURL: '' };
-const google = { PhotoID: 2, ClinicID: 5, PhotoReference: 'A'.repeat(60), PhotoURL: 'x' };
-const upload = { PhotoID: 3, ClinicID: 5, PhotoReference: 'user-upload-1-0', PhotoURL: 'https://x.example/u.jpg' };
+const LONG_AGO = new Date('2026-11-01T00:00:00Z');
+const row5 = (PhotoID, PhotoReference, PhotoURL) => ({
+  PhotoID, ClinicID: 5, PhotoReference, PhotoURL, IsPrimary: PhotoID === 1, DisplayOrder: PhotoID - 1, LastUpdated: LONG_AGO
+});
+const site = row5(1, sitePhoto.siteImageReference('b'.repeat(64)), '');
+const google = row5(2, 'A'.repeat(60), 'x');
+const upload = row5(3, 'user-upload-1-0', 'https://x.example/u.jpg');
 const userPhoto = { Source: 'user', PhotoURL: 'https://x.example/new.jpg' };
 const googlePhoto = { Source: 'google', PhotoURL: 'https://maps.googleapis.com/maps/api/place/photo?photoreference=abc' };
 
 /** Approve an edit of clinic 5 and return which of its photos survived. */
 async function approveEdit(existing, photoSource, { photos = [], placeId = 'place-a', attachSite = false } = {}) {
-  store.photos = [...existing];
+  store.photos = existing.map((r, i) => ({ ...r, IsPrimary: i === 0, DisplayOrder: i }));
   store.placeId = 'place-a';
   outsideCalls = [];
   const draftId = addDraft({ DuplicateClinicID: 5, PlaceID: placeId });
@@ -486,7 +513,26 @@ async function approveEdit(existing, photoSource, { photos = [], placeId = 'plac
   if (attachSite) assert.equal((await attach(draftId)).status, 200);
   const res = await approve(draftId, { photoSource, ratingSource: 'manual' });
   assert.equal(res.status, 200);
+  const live = store.photos.filter((r) => r.ClinicID === 5);
+  assert.equal(live.filter((r) => r.IsPrimary).length, live.length ? 1 : 0, 'exactly one primary photo');
+  assert.equal(new Set(live.map((r) => r.DisplayOrder)).size, live.length, 'no two photos share a place');
   return store.photos.map((r) => r.PhotoID).filter((id) => id < 10);
+}
+
+/** Load clinic 5 and save it unchanged, as the admin editor and the wizard do. */
+async function saveAgain() {
+  const { json } = await call('GET', '/api/clinics/5/photos', undefined, null);
+  const asAdmin = json.photos.map((p) => ({ photoUrl: p.url, source: 'google', isPrimary: p.isPrimary || false }));
+  const asWizard = asAdmin.map((p, i) => ({ ...p, isPrimary: p.isPrimary || i === 0 }));
+  assert.equal(json.photos.filter((p) => p.isPrimary).length, 1);
+  for (const photos of [asAdmin, asWizard]) {
+    const body = submission(photos, { flow: 'add_to_existing', existingClinicId: 5, advanced: { placeID: 'place-a' } });
+    const saved = await call('POST', '/api/clinic-management/submissions', body);
+    assert.equal(saved.status, 201, JSON.stringify(saved.json));
+    const was = store.photos;
+    assert.equal((await approve(saved.json.draftId, { photoSource: 'google', ratingSource: 'manual' })).status, 200);
+    assert.deepEqual(store.photos, was);
+  }
 }
 
 test('approving an edit replaces only the kinds of photo it brings, and calls no one', async () => {
@@ -543,6 +589,7 @@ test("a changed PlaceID removes the old business's Google photos", async () => {
   assert.deepEqual(await approveEdit([google], 'google', { placeId }), []);
   assert.equal(outsideCalls.length, 1, 'nothing left to show, so the new place is looked up');
   assert.deepEqual(await approveEdit([google], 'google', { placeId: null }), [2], 'no PlaceID in the draft is no change');
+  assert.deepEqual(await approveEdit([google], 'user', { placeId, photos: liveLinks(2) }), [2], 'never down to no photo');
 });
 
 test('an admin edit that only sends back live photos leaves them alone', async () => {
@@ -596,6 +643,66 @@ test('an edit keeps the live photos it lists and removes the ones it leaves out'
   // Fresh Google photos replace the listed ones; another business's never stay.
   assert.deepEqual(await approveEdit([google, upload], 'both', { photos: [...live(2, 3), googlePhoto] }), [3]);
   assert.deepEqual(await approveEdit([google, upload], 'google', { photos: live(2, 3), placeId: 'place-b' }), [3]);
+});
+
+const liveLinks = (...ids) => ids.map((id) => ({ Source: 'live', PhotoURL: `https://api.test/api/photos/proxy/${id}?size=large` }));
+
+test('new photos follow the kept ones, one photo stays primary, and the clinic can be edited again', async () => {
+  const second = { ...upload, PhotoID: 4 };
+  const placed = () => store.photos.map((r) => [r.PhotoID < 10 ? r.PhotoID : 'new', r.DisplayOrder, r.IsPrimary]);
+
+  // Google photos fetched for a clinic with its own upload.
+  await approveEdit([upload], 'google', { photos: [googlePhoto, googlePhoto] });
+  assert.deepEqual(placed(), [[3, 0, true], ['new', 1, false], ['new', 2, false]]);
+  await saveAgain();
+
+  // An upload added next to kept ones.
+  await approveEdit([google, upload, second], 'both', { photos: [...liveLinks(2, 3, 4), userPhoto] });
+  assert.deepEqual(placed(), [[2, 0, true], [3, 1, false], [4, 2, false], ['new', 3, false]]);
+  await saveAgain();
+
+  // A website photo on a clinic with Google photos. It leads by source, not by flag.
+  await approveEdit([google], 'user', { attachSite: true });
+  assert.deepEqual(placed(), [[2, 0, true], ['new', 1, false]]);
+  assert.equal((await call('GET', '/api/clinics/5/photos')).json.photos[0].attributionUrl, PAGE);
+  await saveAgain();
+
+  // A new website photo in place of the old one, which was primary.
+  await approveEdit([site, google], 'user', { attachSite: true });
+  assert.deepEqual(placed(), [[2, 1, false], ['new', 2, true]]);
+  await saveAgain();
+
+  // The primary photo removed: with a new one, and with nothing new.
+  await approveEdit([upload, second], 'user', { photos: [...liveLinks(4), userPhoto] });
+  assert.deepEqual(placed(), [[4, 1, false], ['new', 2, true]]);
+  await saveAgain();
+  await approveEdit([upload, google, second], 'google', { photos: liveLinks(2, 4) });
+  assert.deepEqual(placed(), [[2, 1, false], [4, 2, true]]);
+  await saveAgain();
+});
+
+test("'both' still adds at most 5 photos, however many are kept", async () => {
+  const many = (photo, n) => Array.from({ length: n }, () => photo);
+  const uploads = [3, 4, 5].map((PhotoID) => ({ ...upload, PhotoID }));
+  await approveEdit(uploads, 'both', { photos: [...liveLinks(3, 4, 5), ...many(userPhoto, 2), ...many(googlePhoto, 9)] });
+  assert.equal(store.photos.length, 3 + 2 + 3);
+});
+
+test('a photo the editor cannot have seen is not removed for being unlisted', async () => {
+  const second = { ...upload, PhotoID: 4 };
+  const later = new Date(Date.now() + 60000);
+  for (const LastUpdated of [later, null]) {
+    const unseen = [{ ...upload, PhotoID: 5, LastUpdated }, { ...google, PhotoID: 6, LastUpdated }];
+    assert.deepEqual(await approveEdit([upload, second, ...unseen], 'user', { photos: liveLinks(3) }), [3, 5, 6]);
+  }
+
+  hidePhoto(2);
+  try {
+    assert.deepEqual(await approveEdit([upload, second, google], 'google', { photos: liveLinks(3) }), [2, 3].reverse());
+  } finally {
+    unhidePhoto(2);
+  }
+  assert.deepEqual(await approveEdit([upload, second, google], 'google', { photos: liveLinks(3) }), [3]);
 });
 
 test('a draft can be approved only once', async () => {

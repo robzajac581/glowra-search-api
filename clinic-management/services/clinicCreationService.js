@@ -15,6 +15,7 @@ const {
   sitePhotosReady
 } = require('../../utils/sitePhoto');
 const { isPhotoProxyUrl, proxiedPhotoId } = require('../../utils/photoUrl');
+const { visiblePhotoSql } = require('../../utils/hiddenPhotos');
 const { assertNotBlocked, SitePhotoError } = require('./sitePhotoService');
 const draftService = require('./draftService');
 const duplicateDetectionService = require('./duplicateDetectionService');
@@ -263,7 +264,20 @@ class ClinicCreationService {
     const sitePhoto = photos.find(isSiteDraftPhoto);
     const userPhotos = photos.filter(p => p.source !== 'google' && p !== sitePhoto);
     const googlePhotosFromDraft = photos.filter(p => p.source === 'google');
-    let displayOrder = 0;
+
+    // Photos already on the clinic keep their place: new ones follow them, and
+    // one becomes primary only if the clinic has no primary left.
+    const { recordset: [onClinic] } = await transaction.request()
+      .input('clinicId', sql.Int, clinicId)
+      .query(`
+        SELECT COUNT(*) AS Photos, MAX(DisplayOrder) AS LastOrder, MAX(CAST(IsPrimary AS INT)) AS HasPrimary
+        FROM ClinicPhotos WHERE ClinicID = @clinicId
+      `);
+    const alreadyThere = onClinic?.Photos || 0;
+    const firstOrder = alreadyThere > 0 ? (onClinic.LastOrder ?? -1) + 1 : 0;
+    let added = 0;
+    const nextOrder = () => firstOrder + added;
+    const nextIsPrimary = () => (added === 0 && !onClinic?.HasPrimary ? 1 : 0);
 
     const hasProvenance = await tableHasPhotoProvenance(transaction, 'ClinicPhotos', { forWrite: true });
     const checkBlocks = await sitePhotosReady(transaction);
@@ -275,10 +289,10 @@ class ClinicCreationService {
         const request = new sql.Request(transaction);
         request.input('clinicId', sql.Int, clinicId);
         // User photos don't have Google photo references, use placeholder
-        request.input('photoReference', sql.NVarChar(1000), `user-upload-${Date.now()}-${displayOrder}`);
+        request.input('photoReference', sql.NVarChar(1000), `user-upload-${Date.now()}-${nextOrder()}`);
         request.input('photoURL', sql.NVarChar(2000), photo.photoUrl);
-        request.input('isPrimary', sql.Bit, displayOrder === 0 ? 1 : 0);
-        request.input('displayOrder', sql.Int, displayOrder);
+        request.input('isPrimary', sql.Bit, nextIsPrimary());
+        request.input('displayOrder', sql.Int, nextOrder());
         request.input('photoType', sql.NVarChar(50), photo.photoType || 'clinic');
 
         const provenance = provenanceSql(request, hasProvenance, ownerProvenance(photo.photoUrl));
@@ -287,16 +301,17 @@ class ClinicCreationService {
           INSERT INTO ClinicPhotos (ClinicID, PhotoReference, PhotoURL, IsPrimary, DisplayOrder, LastUpdated${provenance.columns})
           VALUES (@clinicId, @photoReference, @photoURL, @isPrimary, @displayOrder, GETDATE()${provenance.values})
         `);
-        
-        displayOrder++;
+
+        added++;
       }
     }
 
     // The clinic's website photo is published whatever photoSource says: it is
     // on the draft only because an admin put it there. (GLO-158)
     if (sitePhoto) {
-      await this.publishSitePhoto(clinicId, sitePhoto, displayOrder, hasProvenance, transaction);
-      displayOrder++;
+      const place = { displayOrder: nextOrder(), isPrimary: nextIsPrimary() };
+      await this.publishSitePhoto(clinicId, sitePhoto, place, hasProvenance, transaction);
+      added++;
     }
 
     // Add Google photos if using 'google' or 'both'
@@ -304,20 +319,20 @@ class ClinicCreationService {
       // First try to use Google photos from draft
       if (googlePhotosFromDraft.length > 0) {
         // Limit Google photos based on source
-        const maxGooglePhotos = photoSource === 'both' ? Math.max(0, 5 - displayOrder) : 10;
+        const maxGooglePhotos = photoSource === 'both' ? Math.max(0, 5 - added) : 10;
         const photosToAdd = googlePhotosFromDraft.slice(0, maxGooglePhotos);
 
         for (const photo of photosToAdd) {
           const request = new sql.Request(transaction);
           request.input('clinicId', sql.Int, clinicId);
           // Extract photo reference from URL or use photo.reference if available
-          const photoReference = photo.reference || this.extractPhotoReference(photo.photoUrl) || `google-${Date.now()}-${displayOrder}`;
+          const photoReference = photo.reference || this.extractPhotoReference(photo.photoUrl) || `google-${Date.now()}-${nextOrder()}`;
           request.input('photoReference', sql.NVarChar(1000), photoReference);
           request.input('photoURL', sql.NVarChar(2000), photo.photoUrl);
           request.input('width', sql.Int, photo.width || null);
           request.input('height', sql.Int, photo.height || null);
-          request.input('isPrimary', sql.Bit, displayOrder === 0 ? 1 : 0);
-          request.input('displayOrder', sql.Int, displayOrder);
+          request.input('isPrimary', sql.Bit, nextIsPrimary());
+          request.input('displayOrder', sql.Int, nextOrder());
 
           const provenance = provenanceSql(request, hasProvenance, googleProvenance(photo.photoUrl));
 
@@ -326,29 +341,29 @@ class ClinicCreationService {
             VALUES (@clinicId, @photoReference, @photoURL, @width, @height, @isPrimary, @displayOrder, GETDATE()${provenance.values})
           `);
           
-          displayOrder++;
+          added++;
         }
-      } else if (draft.placeId && !(await this.clinicHasPhotos(clinicId, transaction))) {
+      } else if (draft.placeId && alreadyThere + added === 0) {
         // Fallback: fetch from Google API (billed), only for a clinic that would
         // otherwise have no photo at all. Its own photos count (GLO-144).
         try {
           const googlePhotos = await fetchPlacePhotos(draft.placeId);
           
           // Limit Google photos based on source
-          const maxGooglePhotos = photoSource === 'both' ? Math.max(0, 5 - displayOrder) : 10;
+          const maxGooglePhotos = photoSource === 'both' ? Math.max(0, 5 - added) : 10;
           const photosToAdd = googlePhotos.slice(0, maxGooglePhotos);
 
           for (const photo of photosToAdd) {
             const request = new sql.Request(transaction);
             request.input('clinicId', sql.Int, clinicId);
             // Google photos from API have reference field
-            const photoReference = photo.reference || this.extractPhotoReference(photo.urls?.large || photo.url) || `google-${Date.now()}-${displayOrder}`;
+            const photoReference = photo.reference || this.extractPhotoReference(photo.urls?.large || photo.url) || `google-${Date.now()}-${nextOrder()}`;
             request.input('photoReference', sql.NVarChar(1000), photoReference);
             request.input('photoURL', sql.NVarChar(2000), photo.urls?.large || photo.url);
             request.input('width', sql.Int, photo.width || null);
             request.input('height', sql.Int, photo.height || null);
-            request.input('isPrimary', sql.Bit, displayOrder === 0 ? 1 : 0);
-            request.input('displayOrder', sql.Int, displayOrder);
+            request.input('isPrimary', sql.Bit, nextIsPrimary());
+            request.input('displayOrder', sql.Int, nextOrder());
 
             const provenance = provenanceSql(request, hasProvenance, googleProvenance(photo.urls?.large || photo.url));
 
@@ -357,7 +372,7 @@ class ClinicCreationService {
               VALUES (@clinicId, @photoReference, @photoURL, @width, @height, @isPrimary, @displayOrder, GETDATE()${provenance.values})
             `);
             
-            displayOrder++;
+            added++;
           }
         } catch (error) {
           console.warn('Failed to fetch Google photos:', error.message);
@@ -366,8 +381,22 @@ class ClinicCreationService {
       }
     }
 
+    // The primary photo was removed and nothing new took its place.
+    if (added === 0 && alreadyThere > 0 && !onClinic.HasPrimary) {
+      await transaction.request()
+        .input('clinicId', sql.Int, clinicId)
+        .query(`
+          UPDATE ClinicPhotos SET IsPrimary = 1
+          WHERE PhotoID = (
+            SELECT TOP 1 PhotoID FROM ClinicPhotos
+            WHERE ClinicID = @clinicId
+            ORDER BY ${primaryPhotoOrderSql(hasProvenance)}
+          )
+        `);
+    }
+
     // Update GooglePlacesData.Photo with primary photo URL
-    if (displayOrder > 0) {
+    if (added > 0) {
       const primaryPhotoResult = await transaction.request()
         .input('clinicId', sql.Int, clinicId)
         .query(`
@@ -389,7 +418,7 @@ class ClinicCreationService {
   }
 
   /** Write the ClinicPhotos row for a draft's website photo. The image is already stored. */
-  async publishSitePhoto(clinicId, photo, displayOrder, hasProvenance, transaction) {
+  async publishSitePhoto(clinicId, photo, { displayOrder, isPrimary }, hasProvenance, transaction) {
     if (!hasProvenance) {
       throw new SitePhotoError(503, 'site_photos_not_set_up', 'Website photos need migrations/addPhotoProvenance.sql');
     }
@@ -404,7 +433,7 @@ class ClinicCreationService {
     request.input('height', sql.Int, photo.height || null);
     request.input('attributionText', sql.NVarChar(500), `Photo from ${siteHost(photo.sourcePageURL)}`);
     request.input('attributionURL', sql.NVarChar(1000), photo.sourcePageURL);
-    request.input('isPrimary', sql.Bit, displayOrder === 0 ? 1 : 0);
+    request.input('isPrimary', sql.Bit, isPrimary);
     request.input('displayOrder', sql.Int, displayOrder);
     const provenance = provenanceSql(request, hasProvenance, siteProvenance(photo));
 
@@ -425,8 +454,10 @@ class ClinicCreationService {
    * An edit also sends back links to the live photos it wants to keep. If it
    * lists any, that list decides about uploads and Google photos: listed ones
    * stay, even next to new uploads, and unlisted ones were removed by the
-   * editor. New Google photos still replace all the old ones, which they would
-   * otherwise duplicate.
+   * editor. A photo the editor can't have seen is not theirs to remove, so it
+   * stays: one written after the draft was submitted, or one we hide. New
+   * Google photos still replace all the old ones, which they would otherwise
+   * duplicate.
    *
    * @param {boolean} placeIdChanged - the draft gives the clinic another PlaceID
    */
@@ -440,10 +471,18 @@ class ClinicCreationService {
     if (!hasSitePhoto && !usesUserPhotos && !usesGooglePhotos && !listsKept) return;
 
     const bringsGooglePhotos = usesGooglePhotos && photos.some(p => p.source === 'google');
-    const replacesAllGoogle = bringsGooglePhotos || placeIdChanged;
+    // Another business's photos go only when something can take their place:
+    // 'user' with nothing new would leave the clinic with no photo at all.
+    const replacesAllGoogle = bringsGooglePhotos
+      || (placeIdChanged && (usesGooglePhotos || usesUserPhotos || hasSitePhoto));
     const replacesGoogle = replacesAllGoogle || listsKept || (usesUserPhotos && !usesGooglePhotos);
-    // Integers read from the database, so safe to write into the SQL.
-    const unlisted = listsKept ? ` AND PhotoID NOT IN (${keptIds.join(', ')})` : '';
+    // The IDs are integers read from the database, so safe to write into the
+    // SQL. Both dates are GETDATE() on the database server; if either is NULL
+    // the comparison is not true and the photo stays.
+    const unlisted = listsKept
+      ? ` AND PhotoID NOT IN (${keptIds.join(', ')}) AND ${visiblePhotoSql()}`
+        + ' AND LastUpdated <= (SELECT SubmittedAt FROM ClinicDrafts WHERE DraftID = @draftId)'
+      : '';
 
     const replaced = [
       hasSitePhoto && "PhotoReference LIKE 'site-image-%'",
@@ -453,6 +492,7 @@ class ClinicCreationService {
     if (replaced.length > 0) {
       await transaction.request()
         .input('clinicId', sql.Int, clinicId)
+        .input('draftId', sql.Int, draft.draftId)
         .query(`DELETE FROM ClinicPhotos WHERE ClinicID = @clinicId AND (${replaced.join(' OR ')})`);
     }
 
@@ -468,14 +508,6 @@ class ClinicCreationService {
       .input('clinicId', sql.Int, clinicId)
       .query('SELECT PhotoID FROM ClinicPhotos WHERE ClinicID = @clinicId');
     return recordset.map((row) => row.PhotoID).filter((id) => linked.has(id));
-  }
-
-  /** Does the clinic have any photo right now, inside this transaction? */
-  async clinicHasPhotos(clinicId, transaction) {
-    const { recordset } = await transaction.request()
-      .input('clinicId', sql.Int, clinicId)
-      .query('SELECT TOP 1 PhotoID FROM ClinicPhotos WHERE ClinicID = @clinicId');
-    return recordset.length > 0;
   }
 
   /** Would this draft give the clinic a different PlaceID? Call before updating Clinics. */

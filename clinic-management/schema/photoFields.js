@@ -3,6 +3,8 @@
  * Single source of truth for photo upload validation
  */
 
+const { isPhotoProxyUrl } = require('../../utils/photoUrl');
+
 const PHOTO_TYPES = ['clinic', 'icon', 'logo'];
 const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
@@ -179,7 +181,8 @@ function validateClinicPhotos(photos) {
       });
     });
     
-    if (photo.isPrimary) primaryCount++;
+    // A link to a photo already live only says "keep it"; its flags are unused.
+    if (photo.isPrimary && !isPhotoProxyUrl(photo.photoURL || photo.photoUrl)) primaryCount++;
   });
   
   // Warn if multiple primary photos (will use first one)
