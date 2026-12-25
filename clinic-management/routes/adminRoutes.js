@@ -16,6 +16,15 @@ const { createAuthRateLimiter } = require('../middleware/authRateLimit');
 
 // GLO-29: every admin route declares its role allowlist explicitly.
 const adminOnly = requireRole(ADMIN_ROLES);
+const sitePhotoService = require('../services/sitePhotoService');
+const { isSiteDraftPhoto } = require('../../utils/sitePhoto');
+
+/** Answer a SitePhotoError with its own status. Returns false for any other error. */
+function sendSitePhotoError(res, error) {
+  if (!(error instanceof sitePhotoService.SitePhotoError)) return false;
+  res.status(error.status).json({ success: false, code: error.code, error: error.message });
+  return true;
+}
 
 // GLO-30: throttle failed logins per IP and per account.
 const adminLoginLimiter = createAuthRateLimiter({ name: 'admin-login' });
@@ -523,9 +532,11 @@ router.get('/drafts/:draftId', adminOnly, async (req, res) => {
     
     // Calculate default photo source based on user photos count
     // Note: draft.photos is now normalized to camelCase
-    const userPhotoCount = draft.photos ? draft.photos.filter(p => p.source !== 'google').length : 0;
+    const hasSitePhoto = (draft.photos || []).some(isSiteDraftPhoto);
+    const userPhotoCount = draft.photos ? draft.photos.filter(p => !['google', 'live'].includes(p.source)).length : 0;
     let defaultPhotoSource = 'google';
-    if (userPhotoCount >= 3) {
+    // A clinic with its own website photo needs no Google photos (GLO-158).
+    if (userPhotoCount >= 3 || hasSitePhoto) {
       defaultPhotoSource = 'user';
     } else if (userPhotoCount > 0) {
       defaultPhotoSource = 'both';
@@ -643,6 +654,8 @@ router.put('/drafts/:draftId', adminOnly, async (req, res) => {
  *         description: Clinic created/updated
  *       400:
  *         description: Validation error
+ *       409:
+ *         description: The draft was already approved, merged or rejected (draft_closed), or its photo was taken down (photo_blocked)
  */
 router.post('/drafts/:draftId/approve', adminOnly, async (req, res) => {
   try {
@@ -679,6 +692,7 @@ router.post('/drafts/:draftId/approve', adminOnly, async (req, res) => {
       message: `Clinic ${result.status === 'merged' ? 'updated' : 'created'} successfully`
     });
   } catch (error) {
+    if (sendSitePhotoError(res, error)) return;
     console.error('Approve draft error:', error);
     
     if (error.message.includes('missing required')) {
@@ -1774,6 +1788,105 @@ router.post('/clinics/deleted/:deletedClinicId/restore', adminOnly, async (req, 
       error: 'Internal server error',
       message: process.env.NODE_ENV === 'development' ? error.message : undefined
     });
+  }
+});
+
+/**
+ * @swagger
+ * /admin/drafts/{draftId}/site-photo:
+ *   put:
+ *     summary: Attach the photo from the clinic's own website (GLO-158)
+ *     description: |
+ *       The only way to record a photo as `site_og`. Replaces an earlier website
+ *       photo on the draft. We store the image; approval publishes it, whatever
+ *       photoSource says. Calls nothing outside our database.
+ *     tags: [Admin Drafts]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: draftId
+ *         required: true
+ *         schema:
+ *           type: integer
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [photoData, sourceUrl, pageUrl, fetchedAt]
+ *             properties:
+ *               photoData: { type: string, description: "Base64 data URL, JPEG/PNG/WebP, at most 600 KB" }
+ *               sourceUrl: { type: string, description: The image URL that was downloaded }
+ *               pageUrl: { type: string, description: The clinic page it was on; the credit links here }
+ *               fetchedAt: { type: string, format: date-time }
+ *               etag: { type: string }
+ *               lastModified: { type: string }
+ *               width: { type: integer }
+ *               height: { type: integer }
+ *     responses:
+ *       200:
+ *         description: Attached
+ *       400:
+ *         description: Not a usable photo, or a detail is missing
+ *       409:
+ *         description: Taken down before (code photo_blocked), or the draft is closed (draft_closed)
+ *       503:
+ *         description: migrations/addSitePhotos.sql has not been run
+ */
+router.put('/drafts/:draftId/site-photo', adminOnly, async (req, res) => {
+  try {
+    const draftId = Number(req.params.draftId);
+    if (!Number.isInteger(draftId)) {
+      return res.status(400).json({ success: false, error: 'Invalid draft ID' });
+    }
+    res.json({ success: true, ...(await sitePhotoService.attachToDraft(draftId, req.body)) });
+  } catch (error) {
+    if (sendSitePhotoError(res, error)) return;
+    console.error('Attach site photo error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+/**
+ * @swagger
+ * /admin/photo-takedowns:
+ *   post:
+ *     summary: Remove a website photo everywhere and block it from coming back
+ *     description: |
+ *       Removes it from live clinics, restorable deleted clinics and drafts,
+ *       deletes the image, and records who asked and why. Can't be undone.
+ *     tags: [Admin Clinics]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [reason]
+ *             properties:
+ *               photoId: { type: integer, description: The live photo. Give this or sourceUrl }
+ *               sourceUrl: { type: string, description: "The image URL, when the photo is not live" }
+ *               blockSite: { type: boolean, description: "With photoId: remove and block every photo from that website. Refused on shared booking and site-builder hosts" }
+ *               includeOtherClinics: { type: boolean, description: "With blockSite: also delete other clinics' photos from that website" }
+ *               reason: { type: string }
+ *               requestedBy: { type: string, description: Who complained }
+ *     responses:
+ *       200:
+ *         description: Removed and blocked
+ *       404:
+ *         description: No website photo with that photoId
+ */
+router.post('/photo-takedowns', adminOnly, async (req, res) => {
+  try {
+    res.json({ success: true, ...(await sitePhotoService.takeDown(req.body || {}, req.adminUser.email)) });
+  } catch (error) {
+    if (sendSitePhotoError(res, error)) return;
+    console.error('Photo takedown error:', error);
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 

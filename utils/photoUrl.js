@@ -26,6 +26,8 @@
  *      Google answers with 403.
  */
 
+const { siteImageHash } = require('./sitePhoto');
+
 const GOOGLE_PHOTO_ENDPOINT = 'https://maps.googleapis.com/maps/api/place/photo';
 
 // Named sizes the photo proxy accepts, and the `maxwidth` each maps to.
@@ -116,6 +118,7 @@ function requireGooglePlacesApiKey(context) {
  * genuine uploads, and `google-<clinic>-<n>` for an older import that never
  * captured the real reference. Neither is valid at Google's photo endpoint --
  * for those rows `PhotoURL` is the authoritative value, not a derived one.
+ * `site-image-<hash>` marks a website photo we store (utils/sitePhoto.js).
  *
  * Real references are opaque and long (400+ characters in the current data);
  * the length floor is a backstop against some other short sentinel appearing.
@@ -127,6 +130,7 @@ function isGooglePhotoReference(reference) {
   if (trimmed === '') return false;
   if (trimmed.startsWith('user-upload')) return false;
   if (trimmed.startsWith('google-')) return false;
+  if (trimmed.startsWith('site-image-')) return false;
 
   return trimmed.length > 40;
 }
@@ -236,6 +240,27 @@ function photoProxyUrl(baseURL, photoId, size = DEFAULT_PHOTO_SIZE) {
 }
 
 /**
+ * Is this a link to one of our own photo routes? Goes by path, because the host
+ * differs between production, previews and local runs.
+ */
+function isPhotoProxyUrl(value) {
+  if (typeof value !== 'string') return false;
+  try {
+    const { pathname } = new URL(value.trim(), 'https://relative.invalid');
+    return /^\/api\/photos\/(proxy|clinic)\/[^/]+\/?$/i.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** The PhotoID in a link to our own photo proxy, or null. */
+function proxiedPhotoId(value) {
+  if (!isPhotoProxyUrl(value)) return null;
+  const match = new URL(value.trim(), 'https://relative.invalid').pathname.match(/\/proxy\/(\d{1,9})\/?$/i);
+  return match ? Number(match[1]) : null;
+}
+
+/**
  * Decide what a client should be told to fetch for a clinic's primary photo.
  *
  * Preference order, and why:
@@ -243,6 +268,7 @@ function photoProxyUrl(baseURL, photoId, size = DEFAULT_PHOTO_SIZE) {
  *   1. A `ClinicPhotos` row with a real Google reference -> our photo proxy.
  *      The proxy constructs the key-bearing URL per request, caches the bytes,
  *      and keeps the credential server-side.
+ *      A website photo is served from our database through the same proxy.
  *   2. That row's own `PhotoURL`, when it is directly servable -- a user
  *      upload. These rows have no Google reference and their stored URL *is*
  *      the authoritative value.
@@ -268,7 +294,7 @@ function resolvePrimaryPhotoUrl({
   googlePhoto = null,
   size = DEFAULT_PHOTO_SIZE
 } = {}) {
-  if (photoId != null && isGooglePhotoReference(photoReference)) {
+  if (photoId != null && (isGooglePhotoReference(photoReference) || siteImageHash(photoReference))) {
     return photoProxyUrl(baseURL, photoId, size);
   }
 
@@ -297,5 +323,7 @@ module.exports = {
   containsApiKey,
   isDirectlyServablePhotoUrl,
   photoProxyUrl,
+  isPhotoProxyUrl,
+  proxiedPhotoId,
   resolvePrimaryPhotoUrl
 };

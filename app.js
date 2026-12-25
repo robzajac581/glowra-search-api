@@ -90,6 +90,8 @@ const { mayNotBillPhoto } = require('./utils/outdatedBrowser');
 // GLO-144: Google photo references are refreshed only when one breaks.
 const { photoRefreshOnFailure, isBrokenReferenceError } = require('./utils/photoRefreshOnFailure');
 const { isPhotoHidden, visiblePhotoSql } = require('./utils/hiddenPhotos');
+const { siteImageHash, imageType } = require('./utils/sitePhoto');
+const { getImage: getSiteImage } = require('./clinic-management/services/sitePhotoService');
 
 /**
  * A Google photo fetch failed. If the reference itself is broken (expired or
@@ -274,6 +276,31 @@ async function sendPhotoWithoutGoogle(res, { cacheFilePath, staleCache, cacheKey
     .json({ error: 'Photo temporarily unavailable', reason });
 }
 
+/** A website photo (GLO-158), from our own database. Cached a day, so a takedown reaches browsers soon. */
+async function sendSitePhoto(res, pool, imageHash) {
+  const image = await getSiteImage(pool, imageHash);
+  if (!image) return res.status(404).json({ error: 'Photo not found' });
+  res.set({
+    'Content-Type': image.ContentType,
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'public, max-age=86400',
+    'ETag': `"${imageHash}"`
+  });
+  return res.send(image.ImageData);
+}
+
+/**
+ * The type to serve a non-Google photo URL's response as. Throws if it isn't an
+ * image, so a web page (or an SVG, which can carry script) is never cached or
+ * served from this host.
+ */
+function fetchedImageType(header, body) {
+  if (/^image\/(jpe?g|png|webp|gif|avif)\s*(;|$)/i.test(header || '')) return header;
+  const type = imageType(body); // some hosts send images as application/octet-stream
+  if (!type) throw new Error(`photo URL returned "${header}", not an image`);
+  return type;
+}
+
 /** The Google photo budget (GLO-76) is spent. */
 function sendPhotoBudgetExhausted(res, cache) {
   return sendPhotoWithoutGoogle(res, cache, {
@@ -353,6 +380,9 @@ app.get('/api/photos/clinic/:clinicId', async (req, res) => {
 
     // Resolve what to fetch, in the same preference order the search-index
     // payload uses: Google reference -> directly servable stored URL -> none.
+    const imageHash = siteImageHash(clinic.PrimaryPhotoReference);
+    if (imageHash) return await sendSitePhoto(res, pool, imageHash);
+
     let photoURL = null;
     let isGooglePhoto = false;
     // The PhotoID the resolved photo actually came from, or null when it came
@@ -453,7 +483,9 @@ app.get('/api/photos/clinic/:clinicId', async (req, res) => {
       });
 
       const imageBuffer = Buffer.from(response.data);
-      const contentType = response.headers['content-type'] || 'image/jpeg';
+      const contentType = isGooglePhoto
+        ? response.headers['content-type'] || 'image/jpeg'
+        : fetchedImageType(response.headers['content-type'], imageBuffer);
 
       // Cache the image. Never throws: if the save fails, the image is still sent.
       await photoCacheStore.store(cacheKey, imageBuffer, {
@@ -574,6 +606,8 @@ app.get('/api/photos/proxy/:photoId', async (req, res) => {
     }
 
     const photo = result.recordset[0];
+    const imageHash = siteImageHash(photo.PhotoReference);
+    if (imageHash) return await sendSitePhoto(res, pool, imageHash);
 
     // Which of the two kinds of row is this?
     //
@@ -668,7 +702,9 @@ app.get('/api/photos/proxy/:photoId', async (req, res) => {
       });
 
       const imageBuffer = Buffer.from(response.data);
-      const contentType = response.headers['content-type'] || 'image/jpeg';
+      const contentType = isBilledFetch
+        ? response.headers['content-type'] || 'image/jpeg'
+        : fetchedImageType(response.headers['content-type'], imageBuffer);
 
       // Cache the image. Never throws: if the save fails, the image is still sent.
       await photoCacheStore.store(cacheKey, imageBuffer, {
@@ -2315,6 +2351,7 @@ app.get('/api/clinics/:clinicId/photos', async (req, res) => {
         Width,
         Height,
         AttributionText,
+        AttributionURL,
         IsPrimary,
         DisplayOrder,
         LastUpdated
@@ -2346,6 +2383,8 @@ app.get('/api/clinics/:clinicId/photos', async (req, res) => {
         width: photo.Width,
         height: photo.Height,
         attribution: photo.AttributionText,
+        // Set on website photos: the clinic page to link the credit to (GLO-158).
+        attributionUrl: photo.AttributionURL || null,
         isPrimary: photo.IsPrimary,
         displayOrder: photo.DisplayOrder,
         lastUpdated: photo.LastUpdated

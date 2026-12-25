@@ -13,6 +13,7 @@
 const { sql, db } = require('../db');
 const { fetchPlacePhotos } = require('../utils/googlePlaces');
 const { tableHasPhotoProvenance, provenanceSql, googleProvenance } = require('../utils/photoProvenance');
+const { ownPhotoSql } = require('../utils/sitePhoto');
 
 // Configuration
 const MAX_PHOTOS_PER_CLINIC = process.env.MAX_PHOTOS_PER_CLINIC || 20;
@@ -48,10 +49,10 @@ async function fetchPhotosForClinic(pool, clinicId, clinicName, placeId, maxPhot
     
     const hasProvenance = await tableHasPhotoProvenance(pool, 'ClinicPhotos', { forWrite: true });
 
-    // Delete existing photos for this clinic
+    // Delete this clinic's Google photos; its own stay
     await pool.request()
       .input('clinicId', sql.Int, clinicId)
-      .query('DELETE FROM ClinicPhotos WHERE ClinicID = @clinicId');
+      .query(`DELETE FROM ClinicPhotos WHERE ClinicID = @clinicId AND NOT ${ownPhotoSql()}`);
     
     // Insert new photos
     let insertedCount = 0;

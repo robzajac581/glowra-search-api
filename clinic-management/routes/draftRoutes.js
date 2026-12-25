@@ -232,7 +232,7 @@ router.post('/:draftId/approve', async (req, res) => {
     });
   } catch (error) {
     console.error('Error approving draft:', error);
-    res.status(400).json({
+    res.status(error.status || 400).json({
       error: 'Failed to approve draft',
       message: error.message
     });
@@ -405,7 +405,7 @@ router.post('/:draftId/merge', async (req, res) => {
     });
   } catch (error) {
     console.error('Error merging draft:', error);
-    res.status(400).json({
+    res.status(error.status || 400).json({
       error: 'Failed to merge draft',
       message: error.message
     });

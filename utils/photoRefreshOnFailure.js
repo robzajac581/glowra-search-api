@@ -16,8 +16,8 @@
  *      (PHOTO_REFRESH_ON_FAILURE_DAILY_CAP, default 50; 0 disables). hydrate()
  *      reloads the count of clinics refreshed in the last 24h at boot, so a
  *      deploy does not reset it.
- *   3. Never for a clinic with any photo of its own (user upload today;
- *      website photos once GLO-80/83 land): see OWN_PHOTO_SQL. Its failed
+ *   3. Never for a clinic with any photo of its own (uploaded, or
+ *      from its website): see ownPhotoSql in utils/sitePhoto.js. Its failed
  *      Google photos are hidden from responses instead (utils/hiddenPhotos.js).
  *   4. Never with DISABLE_SCHEDULED_JOBS=true, so a local run against the
  *      production database makes no Google calls and writes no photo rows.
@@ -171,7 +171,8 @@ function createPhotoRefreshOnFailure({
 /** The production instance, wired to the database and the refresh job. */
 function createDefault() {
   const { sql, db } = require('../db');
-  const { refreshClinicPhotos, OWN_PHOTO_SQL } = require('../jobs/scheduledRefresh');
+  const { refreshClinicPhotos } = require('../jobs/scheduledRefresh');
+  const { ownPhotoSql } = require('./sitePhoto');
 
   return createPhotoRefreshOnFailure({
     dailyCap: parseDailyCap(process.env.PHOTO_REFRESH_ON_FAILURE_DAILY_CAP),
@@ -185,10 +186,10 @@ function createDefault() {
           SELECT c.ClinicID, c.ClinicName, c.PlaceID,
             CASE WHEN EXISTS (
               SELECT 1 FROM ClinicPhotos own
-              WHERE own.ClinicID = c.ClinicID AND own.${OWN_PHOTO_SQL}
+              WHERE own.ClinicID = c.ClinicID AND ${ownPhotoSql('own')}
             ) THEN 1 ELSE 0 END AS HasOwnPhotos,
             (SELECT MAX(g.LastUpdated) FROM ClinicPhotos g
-             WHERE g.ClinicID = c.ClinicID AND NOT (g.${OWN_PHOTO_SQL})) AS LastGooglePhotoUpdate
+             WHERE g.ClinicID = c.ClinicID AND NOT ${ownPhotoSql('g')}) AS LastGooglePhotoUpdate
           FROM Clinics c
           WHERE c.ClinicID = @clinicId
         `);
@@ -206,7 +207,7 @@ function createDefault() {
         SELECT COUNT(DISTINCT ClinicID) AS Refreshed
         FROM ClinicPhotos
         WHERE LastUpdated > DATEADD(hour, -24, GETDATE())
-          AND NOT (${OWN_PHOTO_SQL})
+          AND NOT ${ownPhotoSql()}
       `);
       return result.recordset[0]?.Refreshed || 0;
     }

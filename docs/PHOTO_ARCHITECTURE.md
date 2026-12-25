@@ -501,3 +501,27 @@ ORDER BY DisplayOrder;
 
 **This architecture is production-ready and optimized for your use case!** 🚀
 
+## Website photos (GLO-158)
+
+A clinic can be published with the photo from its own website instead of Google's. This needs no
+PlaceID and makes no Google calls.
+
+1. The ingestion pipeline finds the image, shrinks it to 800px and creates a draft as usual.
+2. `PUT /api/clinic-management/admin/drafts/:draftId/site-photo` (admin token) attaches it with its
+   image URL, page URL, fetch time and ETag. Nothing else can record a photo as `site_og`; the public
+   submission route records owner uploads only.
+3. Approval writes a `ClinicPhotos` row: `Source` `site_og`, `LicenceBasis` `implied_og`,
+   `PhotoReference` `site-image-<sha256>`, empty `PhotoURL`. The credit is in `AttributionText` and
+   `AttributionURL`.
+4. `/api/photos/...` serves the image from `ClinicPhotoImages`, once per distinct file, at most
+   600 KB each. The database is capped at 2 GB; 118 MB was used on 2026-12-24.
+
+**Takedown:** `POST /api/clinic-management/admin/photo-takedowns` with `photoId` (or `sourceUrl`),
+`reason` and `requestedBy`. It deletes the photo from live clinics, restorable deleted clinics and
+drafts, and logs a row in `ClinicPhotoBlocks` that refuses the same file or address later. Add
+`blockSite: true` to refuse everything from that website; it is not allowed on booking, social and
+site-builder hosts that many businesses share, and asks for `includeOtherClinics: true` before
+deleting other clinics' photos. It can't be undone. Browsers may show their
+own copy for up to a day. A clinic left with no photo drops out of search.
+
+Tables: `migrations/addSitePhotos.sql`. Until it is run, attaching answers 503.
