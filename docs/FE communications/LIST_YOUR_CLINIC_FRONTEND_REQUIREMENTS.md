@@ -517,6 +517,8 @@ The frontend will need these backend endpoints:
 }
 ```
 
+`existingClinic` is `null` when the duplicate check could not run. Show `message` either way.
+
 ---
 
 ## State Management

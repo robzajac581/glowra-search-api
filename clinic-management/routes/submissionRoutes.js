@@ -149,6 +149,7 @@ function isAdminRequest(req) {
  *                 duplicateWarning:
  *                   type: object
  *                   nullable: true
+ *                   description: A possible match, or a check that could not run (existingClinic and confidence are then null). Null when the check ran and found nothing
  *                 droppedPhotos:
  *                   type: integer
  *                   description: Photos left out because they claim a source this caller may not use. Links to photos already live are not counted; they mark photos to keep

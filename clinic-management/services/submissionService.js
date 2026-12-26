@@ -105,7 +105,11 @@ class SubmissionService {
       let resolvedDuplicateClinicId = submission.existingClinicId || null;
       if (submission.flow === 'new_clinic' && submission.clinic) {
         const submittedPlaceId = submission.clinic.placeID || submission.advanced?.placeID || null;
-        const placeIdDuplicate = await duplicateDetectionService.findExactPlaceIdDuplicate(submittedPlaceId);
+        // A failed check must not lose the submission, or pass for "no match": the draft
+        // is saved and marked below. Approving it checks the PlaceID again.
+        let checkFailed = false;
+        const placeIdDuplicate = await duplicateDetectionService.findExactPlaceIdDuplicate(submittedPlaceId)
+          .catch(() => { checkFailed = true; return null; });
         if (placeIdDuplicate?.clinicId) {
           resolvedDuplicateClinicId = placeIdDuplicate.clinicId;
         }
@@ -134,6 +138,13 @@ class SubmissionService {
             confidence: topMatch?.confidence || 'high',
             matchReason: topMatch?.matchReason || 'PlaceID match'
           };
+        } else if (checkFailed || duplicateCheck.incomplete) {
+          duplicateWarning = {
+            message: "We couldn't check whether this clinic is already listed",
+            existingClinic: null,
+            confidence: null,
+            matchReason: 'Duplicate check did not finish'
+          };
         }
       }
 
@@ -159,7 +170,10 @@ class SubmissionService {
       request.input('submissionFlow', sql.NVarChar, submission.flow);
       request.input('submissionId', sql.NVarChar, submissionId);
       request.input('duplicateClinicID', sql.Int, resolvedDuplicateClinicId);
-      request.input('notes', sql.NVarChar(sql.MAX), duplicateWarning ? `Potential duplicate detected: ${JSON.stringify(duplicateWarning)}` : null);
+      request.input('notes', sql.NVarChar(sql.MAX), duplicateWarning
+        // The nightly ingestion run holds any draft whose note starts with "Potential duplicate".
+        ? `Potential duplicate ${duplicateWarning.confidence ? 'detected' : 'not ruled out'}: ${JSON.stringify(duplicateWarning)}`
+        : null);
       
       // Advanced fields
       const advanced = submission.advanced || {};

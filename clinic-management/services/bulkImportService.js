@@ -105,6 +105,7 @@ class BulkImportService {
           clinicName: draft.ClinicName,
           status: draft.Status,
           duplicates: duplicateCheck.hasDuplicates ? duplicateCheck.matches : [],
+          duplicateCheckIncomplete: duplicateCheck.incomplete,
           missingRequiredFields: missingFields
         });
       } catch (error) {

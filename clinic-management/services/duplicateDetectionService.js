@@ -36,15 +36,27 @@ class DuplicateDetectionService {
 
   /**
    * Check for duplicates of a clinic
+   * A check that fails (a database timeout, say) does not stop the others, but it is
+   * never reported as "no match": `incomplete` is true and `failedChecks` names it.
+   * With `incomplete` set, `hasDuplicates: false` does not mean the clinic is new.
    * @param {Object} clinicData - Clinic data to check
    * @returns {Promise<Object>} Duplicate detection results
    */
   async checkDuplicates(clinicData) {
     const matches = [];
-    
+    const failedChecks = [];
+    const attempt = async (name, check, whenFailed) => {
+      try {
+        return await check();
+      } catch {
+        failedChecks.push(name); // already logged by the check itself
+        return whenFailed;
+      }
+    };
+
     // Strategy 1: Exact PlaceID match (highest confidence)
     if (clinicData.placeID) {
-      const placeIdMatch = await this.checkPlaceIDMatch(clinicData.placeID);
+      const placeIdMatch = await attempt('placeID', () => this.checkPlaceIDMatch(clinicData.placeID), null);
       if (placeIdMatch) {
         matches.push({
           ...placeIdMatch,
@@ -57,16 +69,16 @@ class DuplicateDetectionService {
 
     // Strategy 2: Fuzzy name + address match
     if (clinicData.clinicName && clinicData.address) {
-      const nameAddressMatches = await this.checkFuzzyNameAddressMatch(
+      const nameAddressMatches = await attempt('nameAddress', () => this.checkFuzzyNameAddressMatch(
         clinicData.clinicName,
         clinicData.address
-      );
+      ), []);
       matches.push(...nameAddressMatches);
     }
 
     // Strategy 3: Phone number match
     if (clinicData.phone) {
-      const phoneMatch = await this.checkPhoneMatch(clinicData.phone);
+      const phoneMatch = await attempt('phone', () => this.checkPhoneMatch(clinicData.phone), null);
       if (phoneMatch && !matches.some(m => m.clinicId === phoneMatch.clinicId)) {
         matches.push({
           ...phoneMatch,
@@ -79,7 +91,7 @@ class DuplicateDetectionService {
 
     // Strategy 4: Website domain match
     if (clinicData.website) {
-      const websiteMatch = await this.checkWebsiteMatch(clinicData.website);
+      const websiteMatch = await attempt('website', () => this.checkWebsiteMatch(clinicData.website), null);
       if (websiteMatch && !matches.some(m => m.clinicId === websiteMatch.clinicId)) {
         matches.push({
           ...websiteMatch,
@@ -92,11 +104,11 @@ class DuplicateDetectionService {
 
     // Strategy 5: Fuzzy name + city/state match (lower confidence)
     if (clinicData.clinicName && clinicData.city && clinicData.state) {
-      const nameLocationMatches = await this.checkFuzzyNameLocationMatch(
+      const nameLocationMatches = await attempt('nameLocation', () => this.checkFuzzyNameLocationMatch(
         clinicData.clinicName,
         clinicData.city,
         clinicData.state
-      );
+      ), []);
       // Only add if not already matched
       nameLocationMatches.forEach(match => {
         if (!matches.some(m => m.clinicId === match.clinicId)) {
@@ -110,7 +122,7 @@ class DuplicateDetectionService {
     // attached to an existing match for the same clinic rather than adding a
     // second entry. Suite mismatches ('excluded') are not returned here.
     if (clinicData.address) {
-      const addressMatches = await this.checkSameAddressMatch(clinicData);
+      const addressMatches = await attempt('sameAddress', () => this.checkSameAddressMatch(clinicData), []);
       for (const match of addressMatches) {
         const existing = matches.find(m => m.clinicId === match.clinicId);
         if (existing) {
@@ -134,6 +146,8 @@ class DuplicateDetectionService {
     return {
       hasDuplicates: matches.length > 0,
       confidence: matches.length > 0 ? matches[0].confidence : null,
+      incomplete: failedChecks.length > 0,
+      failedChecks,
       matches: matches.map(match => ({
         clinicId: match.clinicId,
         clinicName: match.clinicName,
@@ -219,13 +233,14 @@ class DuplicateDetectionService {
       return null;
     } catch (error) {
       console.error('Error checking PlaceID match:', error);
-      return null;
+      throw error;
     }
   }
 
   /**
    * Find exact PlaceID duplicate candidate.
-   * Returns a clinic object from checkPlaceIDMatch or null.
+   * Returns a clinic object from checkPlaceIDMatch, or null when there is none.
+   * Throws when it could not check, so nobody takes that for "none".
    */
   async findExactPlaceIdDuplicate(placeID, options = {}) {
     if (!placeID || !String(placeID).trim()) {
@@ -301,7 +316,7 @@ class DuplicateDetectionService {
       return matches;
     } catch (error) {
       console.error('Error checking fuzzy name+address match:', error);
-      return [];
+      throw error;
     }
   }
 
@@ -356,7 +371,7 @@ class DuplicateDetectionService {
       return null;
     } catch (error) {
       console.error('Error checking phone match:', error);
-      return null;
+      throw error;
     }
   }
 
@@ -413,7 +428,7 @@ class DuplicateDetectionService {
       return null;
     } catch (error) {
       console.error('Error checking website match:', error);
-      return null;
+      throw error;
     }
   }
 
@@ -477,7 +492,7 @@ class DuplicateDetectionService {
       return matches;
     } catch (error) {
       console.error('Error checking fuzzy name+location match:', error);
-      return [];
+      throw error;
     }
   }
 
@@ -573,7 +588,7 @@ class DuplicateDetectionService {
       return matches;
     } catch (error) {
       console.error('Error checking same-address match:', error);
-      return [];
+      throw error;
     }
   }
 
@@ -613,7 +628,7 @@ class DuplicateDetectionService {
    */
   normalizePhone(phone) {
     if (!phone) return '';
-    return phone.replace(/[\s\-\(\)\.]/g, '');
+    return String(phone).replace(/[\s\-\(\)\.]/g, '');
   }
 
   /**
