@@ -56,6 +56,9 @@ const router = express.Router();
  *                 confidence:
  *                   type: string
  *                   enum: [high, medium, low]
+ *                 incomplete:
+ *                   type: boolean
+ *                   description: True when a check could not run (failedChecks names it). hasDuplicates false then does not mean the clinic is new
  *                 matches:
  *                   type: array
  *                   items:
@@ -271,6 +274,9 @@ router.get('/address-candidates', async (req, res) => {
  *                 confidence:
  *                   type: string
  *                   enum: [high, medium, low]
+ *                 incomplete:
+ *                   type: boolean
+ *                   description: True when a check could not run (failedChecks names it). hasDuplicates false then does not mean the clinic is new
  *                 matches:
  *                   type: array
  *                   items:
